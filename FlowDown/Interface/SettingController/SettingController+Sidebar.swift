@@ -17,7 +17,7 @@
             /// Panes grouped as a Mac settings sidebar spaces them.
             private static let groups: [[Pane]] = [
                 [.general, .inference, .model, .tools],
-                [.memory, .dataControl, .permission],
+                [.dataControl, .permission],
                 [.support],
             ]
 

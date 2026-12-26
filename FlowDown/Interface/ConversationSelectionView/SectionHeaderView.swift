@@ -29,7 +29,7 @@ class SectionHeaderView: UIView {
 
         addSubview(titleLabel)
 
-        let inset = ConversationSelectionView.Cell.Metrics.horizontalInset
+        let inset: CGFloat = 10
         if let accessory {
             addSubview(accessory)
             accessory.snp.makeConstraints { make in

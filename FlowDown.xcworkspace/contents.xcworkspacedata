@@ -19,4 +19,7 @@
    <FileRef
       location = "group:Frameworks/FlowDownModelExchange">
    </FileRef>
+   <FileRef
+      location = "group:Frameworks/ScriptRuntime">
+   </FileRef>
 </Workspace>

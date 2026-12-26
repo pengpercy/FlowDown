@@ -1,33 +1,39 @@
-//
-//  AppDelegate.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 2024/12/31.
-//
-
 import AlertController
 import ChatClientKit
-import CloudKit
-import Combine
 import ConfigurableKit
 import MarkdownView
 #if canImport(MLX)
     import MLX
 #endif
+import os
 import ScrubberKit
 import Storage
 import UIKit
 
 @objc(AppDelegate)
 class AppDelegate: UIResponder, UIApplicationDelegate {
-    private var templateMenuCancellable: AnyCancellable?
+    private var menuCommandsRebuildObserver: MenuCommandsRebuildObserver?
     private var isPresentingExitConfirmation = false
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+        private var filePresenterLifecycleObservers: [NSObjectProtocol] = []
+    #endif
 
-    func application(
-        _ application: UIApplication,
-        didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil,
-    ) -> Bool {
+    /// A first upgrade always waits for "Continue", whatever the state of the app: with scenes it is `.background` here even when
+    /// the app was opened by its icon.
+    static func startMigration(isRunningTests: Bool) {
+        DataAreaMigrationCoordinator.shared.startAtLaunch(awaitUserConfirmationOnFirstUpgrade: !isRunningTests)
+    }
+
+    func application(_: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         guard !RecoveryMode.isActivated else { return true }
+        // Download failures of conversation packages, for the list's red dots (before the first request can fail).
+        ConversationDownloadFailures.shared.install()
+        #if DEBUG
+            // Simulator screenshots in another language: launch with `FLOWDOWN_DEBUG_LANGUAGE=zh-Hans`, then relaunch.
+            if let language = ProcessInfo.processInfo.environment["FLOWDOWN_DEBUG_LANGUAGE"], !language.isEmpty {
+                UserDefaults.standard.set([language], forKey: "AppleLanguages")
+            }
+        #endif
 
         #if targetEnvironment(macCatalyst)
             UIScrollView.appearance().bounces = false
@@ -38,135 +44,166 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         UINavigationBar.appearance().tintColor = .accent
         UISwitch.appearance().onTintColor = .accent
         UIUserInterfaceStyle.subscribeToConfigurableItem()
-
-        StreamAudioEffectSetting.subscribeToConfigurableItem()
-        #if canImport(ActivityKit) && os(iOS) && !targetEnvironment(macCatalyst)
-            LiveActivitySetting.subscribeToConfigurableItem()
-        #endif
-        _ = SoundEffectPlayer.shared
-
         MLX.GPU.startMemoryPressureMonitoring()
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
-        CodeBlockCollapseSetting.subscribeToConfigurableItem()
-        ChatLayoutWidth.subscribeToConfigurableItem()
-        ScrubberConfiguration.subscribeToConfigurableItem()
-        ScrubberConfiguration.setup() // build access control rule
+        MessageContentWidth.subscribeToConfigurableItem()
+        TranslationSettings.subscribeToConfigurableItem()
+        ScrubberConfiguration.setup()
         ModelManager.removeRetiredSettings()
+        RetiredAudioSettings.remove()
+        BrandingLabel.removeRetiredBrandingText()
+        RetiredMemorySettings.remove()
 
         AlertControllerConfiguration.alertImage = .avatar
         AlertControllerConfiguration.accentColor = .accent
         AlertControllerConfiguration.backgroundColor = .background
         AlertControllerConfiguration.separatorColor = SeparatorView.color
+        DefaultMessageSanitizerConfiguration.placeholderText = String(localized: "Continue if not finished")
 
-        DefaultMessageSanitizerConfiguration.placeholderText = String(
-            localized: "Continue if not finished",
-        )
-
-        templateMenuCancellable = ChatTemplateManager.shared.$templates
-            .sink { _ in
-                Task { @MainActor in
-                    UIMenuSystem.main.setNeedsRebuild()
-                }
-            }
-
-        application.registerForRemoteNotifications()
-
-        if SyncEngine.isSyncEnabled {
-            Task {
-                try? await syncEngine.fetchChanges()
+        menuCommandsRebuildObserver = MenuCommandsRebuildObserver()
+        // The 6.0 data-area startup runs entirely off the main thread: opens the active data area, runs Phase 1/2
+        // migration from the strictly read-only legacy `Objects.db` when present, cleans up pending deletions, and
+        // populates the conversation and small-file managers.
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if !isRunningTests { DataAreaQueue.forbidsMainThreadWaits = true }
+        #if DEBUG
+            let isMigrationPreview = MigrationFlowPreviewScenario.current != nil
+        #else
+            let isMigrationPreview = false
+        #endif
+        if !isMigrationPreview { Self.startMigration(isRunningTests: isRunningTests) }
+        #if DEBUG
+            if isMigrationPreview { ConversationManager.listConversationFilesAtLaunch() }
+        #endif
+        if !isRunningTests {
+            NotificationCenter.default.addObserver(
+                forName: ConversationDownloadRequester.networkDidRecoverNotification,
+                object: nil,
+                queue: nil,
+            ) { _ in
+                DataAreaMigrationCoordinator.shared.resumeSession()
             }
         }
-
-        sdb.clearDeletedRecords()
-        DatabaseShrinkScheduler.install()
-
-        UpdateManager.shared.startAutomaticChecks()
-
+        DataAreaSyncStatusMonitor.shared.start()
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+            BackgroundSyncCoordinator.shared.registerTasksAtLaunch(isRunningTests: isRunningTests)
+            if !isRunningTests {
+                installFilePresenterBackgroundLifecycle()
+            }
+        #endif
+        #if !targetEnvironment(macCatalyst)
+            SharedFilesDomain.register()
+        #endif
+        // Exports and Generated Images, made in the background: in the Files app on iPhone and iPad, in iCloud Drive on a
+        // Mac when iCloud is there and sync is on.
+        if !isRunningTests {
+            PublicFolder.prepare()
+            #if DEBUG
+                PublicFolder.saveDebugGeneratedImageIfRequested()
+            #endif
+        }
         return true
     }
 
     func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken _: Data) {
-        guard !RecoveryMode.isActivated else { return }
-        logger.infoFile("Did register for remote notifications")
+        if !RecoveryMode.isActivated { logger.infoFile("Did register for remote notifications") }
     }
-
     func application(_: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        guard !RecoveryMode.isActivated else { return }
-        logger.errorFile("ERROR: Failed to register for notifications: \(error.localizedDescription)")
+        if !RecoveryMode.isActivated { logger.errorFile("ERROR: Failed to register for notifications: \(error.logCode)") }
     }
 
-    func application(
-        _: UIApplication,
-        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
-        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
-    ) {
-        guard let notification = CKNotification(fromRemoteNotificationDictionary: userInfo) else {
-            completionHandler(.noData)
-            return
-        }
-        logger.infoFile("Received cloudkit notification: \(notification)")
+    func application(_: UIApplication, didReceiveRemoteNotification _: [AnyHashable: Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        // FlowDown 6.0 uses file-based iCloud Drive sync and ignores legacy 5.x CloudKit push notifications.
+        completionHandler(.noData)
+    }
 
-        guard notification.containerIdentifier == CloudKitConfig.containerIdentifier else {
-            completionHandler(.noData)
-            return
-        }
-
-        Task {
-            do {
-                logger.infoFile("cloudkit notification fetchChanges")
-                try await syncEngine.fetchChanges()
-                completionHandler(.newData)
-            } catch {
-                logger.errorFile("cloudkit notification fetchLatestChanges: \(error)")
-                completionHandler(.failed)
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+        /// Unregisters `NSFilePresenter`s before iOS suspends the process and re-registers them on foreground return
+        /// so cross-process coordinated writes from `FlowDownFileProvider` never cause `filecoordinationd` to SIGKILL
+        /// the suspended app.
+        private func installFilePresenterBackgroundLifecycle() {
+            guard filePresenterLifecycleObservers.isEmpty else { return }
+            let center = NotificationCenter.default
+            let backgroundObserver = center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main,
+            ) { _ in
+                DataAreaMigrationCoordinator.shared.appDidEnterBackground()
+                let taskLock = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+                let finish: @Sendable () -> Void = {
+                    let id = taskLock.withLock { current -> UIBackgroundTaskIdentifier in
+                        let previous = current
+                        current = .invalid
+                        return previous
+                    }
+                    guard id != .invalid else { return }
+                    DispatchQueue.main.async {
+                        UIApplication.shared.endBackgroundTask(id)
+                    }
+                }
+                let taskId = UIApplication.shared.beginBackgroundTask(withName: "FlowDown.SuspendFilePresenters") {
+                    finish()
+                }
+                taskLock.withLock { $0 = taskId }
+                DataAreaFilePresenterRegistry.suspendForBackground {
+                    finish()
+                }
             }
+            let foregroundObserver = center.addObserver(
+                forName: UIApplication.willEnterForegroundNotification,
+                object: nil,
+                queue: .main,
+            ) { _ in
+                DataAreaFilePresenterRegistry.resumeForForeground()
+                DataAreaMigrationCoordinator.shared.appWillEnterForeground()
+            }
+            filePresenterLifecycleObservers = [backgroundObserver, foregroundObserver]
         }
-    }
+    #endif
 
     #if targetEnvironment(macCatalyst)
-        @objc func terminate(_: Any?) {
-            requestApplicationExit()
-        }
+        /// Quit from the Dock, or by the system as it shuts down.
+        func applicationWillTerminate(_: UIApplication) { saveDraftsThenExit {} }
 
-        @objc override func performClose(_: Any?) {
-            requestApplicationExit()
-        }
+        @objc func terminate(_: Any?) { requestApplicationExit() }
+        @objc override func performClose(_: Any?) { requestApplicationExit() }
 
         func requestApplicationExit() {
-            guard ConversationSessionManager.shared.hasExecutingSessions else {
-                terminateApplication()
-            }
-            presentExitConfirmationIfNeeded()
-        }
-
-        private func presentExitConfirmationIfNeeded() {
+            guard ConversationSessionManager.shared.hasExecutingSessions else { return saveDraftsThenExit { terminateApplication() } }
             guard !isPresentingExitConfirmation else { return }
-            guard let rootViewController = mainWindow?.rootViewController else {
-                terminateApplication()
-            }
-
+            guard let rootViewController = mainWindow?.rootViewController else { return saveDraftsThenExit { terminateApplication() } }
             isPresentingExitConfirmation = true
-
-            let alert = AlertViewController(
-                title: "Exit",
-                message: "Exiting now will interrupt the running conversation.",
-            ) { [weak self] context in
+            let alert = AlertViewController(title: "Exit", message: "Exiting now will interrupt the running conversation.") { [weak self] context in
                 context.addAction(title: "Cancel") {
                     self?.isPresentingExitConfirmation = false
                     context.dispose()
                 }
                 context.addAction(title: "Exit", attribute: .accent) {
                     self?.isPresentingExitConfirmation = false
-                    context.dispose {
-                        terminateApplication()
-                    }
+                    context.dispose { saveDraftsThenExit { terminateApplication() } }
                 }
             }
-
             rootViewController.topMostController.present(alert, animated: true)
         }
     #endif
+}
+
+/// Drafts are saved a second after the last change, which a quit would not wait for. It waits here instead, but never
+/// longer than `timeout`.
+@MainActor
+func saveDraftsThenExit(timeout: DispatchTimeInterval = .seconds(2), save: (@Sendable () -> Void)? = nil, exit: () -> Void) {
+    // The app never got as far as having drafts, and its storage may be what is broken.
+    guard !RecoveryMode.isActivated else { return exit() }
+    let save = save ?? ConversationManager.shared.makeRichEditorObjectsSave()
+    let saved = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        save()
+        saved.signal()
+    }
+    if saved.wait(timeout: .now() + timeout) == .timedOut { Logger.app.errorFile("quitting before the drafts are saved") }
+    exit()
 }
 
 func terminateApplication() -> Never {

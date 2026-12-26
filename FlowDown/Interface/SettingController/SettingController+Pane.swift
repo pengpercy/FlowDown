@@ -12,7 +12,6 @@ extension SettingController {
         case inference
         case model
         case tools
-        case memory
         case dataControl
         case permission
         case support
@@ -23,7 +22,6 @@ extension SettingController {
             case .inference: "bolt"
             case .model: "doc.text.magnifyingglass"
             case .tools: "hammer"
-            case .memory: "moon.stars"
             case .dataControl: "lock.shield"
             case .permission: "key"
             case .support: "envelope"
@@ -36,7 +34,6 @@ extension SettingController {
             case .inference: String(localized: "Inference")
             case .model: String(localized: "Model")
             case .tools: String(localized: "Tools")
-            case .memory: String(localized: "Memory")
             case .dataControl: String(localized: "Data")
             case .permission: String(localized: "Permission")
             case .support: String(localized: "Support")
@@ -49,7 +46,6 @@ extension SettingController {
             case .inference: SettingContent.InferenceController()
             case .model: SettingContent.ModelController()
             case .tools: SettingContent.ToolsController()
-            case .memory: SettingContent.MemoryController()
             case .dataControl: SettingContent.DataControlController()
             case .permission: SettingContent.PermissionController()
             case .support: SettingContent.SupportController()
@@ -76,8 +72,8 @@ extension SettingController.EntryPage {
         case .modelManagement: (.model, nil)
         case .modelEditor: (.model, controller)
         case .tools: (.tools, nil)
-        case .mcp: (.tools, SettingController.SettingContent.MCPController())
-        case .memory: (.memory, nil)
+        case .mcp: (.tools, nil)
+        case .memory: (.general, nil)
         case .dataControl: (.dataControl, nil)
         case .permissionList: (.permission, nil)
         case .contactUs: (.support, nil)

@@ -1,91 +1,88 @@
-//
-//  AppEnvironment.swift
-//  FlowDown
-//
-//  Created by OpenAI Code Assistant on 2/17/25.
-//
-
 import Foundation
-import Security
+import os
 import Storage
 
-/// Centralizes core services so they can be swapped (for previews/tests) without touching global singletons.
 nonisolated enum AppEnvironment {
-    nonisolated struct Container {
-        nonisolated let storage: Storage
-        nonisolated let syncEngine: SyncEngine
+    nonisolated struct Container: @unchecked Sendable {
+        nonisolated let legacyDatabase: any LegacyDatabaseReading
+
+        nonisolated init(legacyDatabase: any LegacyDatabaseReading) {
+            self.legacyDatabase = legacyDatabase
+        }
+
+        nonisolated var isLegacyDatabaseReadOnly: Bool { legacyDatabase.isReadOnly }
+
+        /// Builds the 6.0 data-area container backed strictly by `legacyDatabase` (e.g. `LegacySQLiteReader`).
+        nonisolated static func makeLiveForDataArea(
+            legacyDatabase: any LegacyDatabaseReading,
+            isRunningTests: Bool,
+        ) -> AppEnvironment.Container {
+            #if DEBUG
+                if !isRunningTests {
+                    assert((Bundle.main.infoDictionary?["UIApplicationSupportsMultipleScenes"] as? Bool) == false)
+                }
+            #endif
+            return Container(legacyDatabase: legacyDatabase)
+        }
     }
 
-    private static var container: Container?
-
-    nonisolated static var isBootstrapped: Bool {
-        container != nil
-    }
+    private static let containerLock = OSAllocatedUnfairLock<Container?>(initialState: nil)
+    nonisolated static var isBootstrapped: Bool { containerLock.withLock { $0 != nil } }
 
     nonisolated static var current: Container {
-        guard let container else {
+        guard let container = containerLock.withLock({ $0 }) else {
             fatalError("Call AppEnvironment.bootstrap(_) before accessing dependencies.")
         }
         return container
     }
 
     nonisolated static func bootstrap(_ newValue: Container) {
-        container = newValue
-        Storage.setSyncEngine(newValue.syncEngine)
+        containerLock.withLock { $0 = newValue }
     }
+
+    /// After the 5.x database was deleted: a reader only looks once whether there is one.
+    nonisolated static func lookAgainForLegacyDatabase() {
+        let database = current.legacyDatabase
+        database.close()
+        bootstrap(Container(legacyDatabase: LegacySQLiteReader(databaseDir: database.databaseDir, readsDamaged: true)))
+    }
+
+    #if DEBUG
+        @discardableResult
+        nonisolated static func swapForTesting(_ newValue: Container?) -> Container? {
+            let previous = containerLock.withLock { $0 }
+            if let newValue {
+                bootstrap(newValue)
+            } else {
+                containerLock.withLock { $0 = nil }
+            }
+            return previous
+        }
+
+        nonisolated static func restoreForTesting(_ previous: Container?) {
+            containerLock.withLock { $0 = previous }
+        }
+    #endif
 }
 
 nonisolated extension AppEnvironment.Container {
     nonisolated static func live() throws -> AppEnvironment.Container {
-        let storage = try Storage.db()
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-
-        // Sideloaded / ad-hoc builds have no iCloud entitlement. Creating a
-        // live CKContainer then traps in CloudKit. Fall back to mock sync.
-        let shouldEnableCloudSync = processHasICloudServicesEntitlement()
-            && SyncEngine.isCloudSyncSupported(containerIdentifier: CloudKitConfig.containerIdentifier)
-        let shouldUseMockSync = isRunningTests || !shouldEnableCloudSync
-        if shouldUseMockSync {
-            SyncEngine.setSyncEnabled(false)
-        }
-
-        let mode: SyncEngine.Mode = shouldUseMockSync ? .mock : .live
-
-        #if DEBUG
-            let infoDic = Bundle.main.infoDictionary
-            let value = infoDic?["UIApplicationSupportsMultipleScenes"] as? Bool
-            assert(value == false)
-        #endif
-
-        let syncEngine = SyncEngine(
-            storage: storage,
-            containerIdentifier: CloudKitConfig.containerIdentifier,
-            mode: mode,
-            automaticallySync: !shouldUseMockSync,
+        let reader = LegacySQLiteReader.main()
+        Logger.database.infoFile(
+            "[*] legacy database reader (SQLite3 read-only): \(reader.databaseLocation) (exists=\(reader.hasBackingDatabase))",
         )
-        return .init(storage: storage, syncEngine: syncEngine)
+        return makeLiveForDataArea(legacyDatabase: reader, isRunningTests: isRunningTests)
     }
 }
 
-/// True when this process was signed with CloudKit. Ad-hoc verification
-/// builds omit that restricted entitlement, so live sync must not start.
-private nonisolated func processHasICloudServicesEntitlement() -> Bool {
-    guard let task = SecTaskCreateFromSelf(nil) else { return false }
-    var error: Unmanaged<CFError>?
-    let value = SecTaskCopyValueForEntitlement(
-        task,
-        "com.apple.developer.icloud-services" as CFString,
-        &error,
-    )
-    error?.release()
-    return value != nil
-}
-
-/// Convenience accessors to keep existing call sites small.
-nonisolated var sdb: Storage {
-    AppEnvironment.current.storage
-}
-
-nonisolated var syncEngine: SyncEngine {
-    AppEnvironment.current.syncEngine
+/// The 5.x database for everything that reads it: empty once nothing of it belongs into the data area in use
+/// (`DataAreaMigrationCoordinator.oldDatabase`), and until that area is open unless nothing was moved yet
+/// (`oldDatabaseWhileOpening`). What the launch made before is loaded again then, and the whole file is not read only to find
+/// that nothing is left in it. The database as it is on disk is `AppEnvironment.current.legacyDatabase`.
+nonisolated var legacyDB: any LegacyDatabaseReading {
+    guard FDConvSession.rootState() != .opening else {
+        return DataAreaMigrationCoordinator.shared.oldDatabaseWhileOpening(AppEnvironment.current.legacyDatabase)
+    }
+    return DataAreaMigrationCoordinator.shared.oldDatabase(AppEnvironment.current.legacyDatabase, for: FDConvDataArea.activeArea)
 }

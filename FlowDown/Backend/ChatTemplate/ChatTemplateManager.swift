@@ -1,66 +1,57 @@
-//
-//  ChatTemplateManager.swift
-//  FlowDown
-//
-//  Created by 秋星桥 on 6/28/25.
-//
-
 import ChatClientKit
 import Combine
-import ConfigurableKit
 import Foundation
 import OrderedCollections
 import Storage
-import UIKit
+
+struct ChatTemplate: Identifiable, Codable, Equatable {
+    var id: UUID = .init()
+    var name: String = .init(localized: "Template")
+    var avatar: Data = "😶".textToImage(size: 64)?.pngData() ?? .init()
+    var prompt: String = .init(localized: "Please help me to...")
+    var inheritApplicationPrompt: Bool = true
+
+    func with(_ modification: (inout ChatTemplate) -> Void) -> ChatTemplate {
+        var copy = self
+        modification(&copy)
+        return copy
+    }
+}
 
 class ChatTemplateManager {
     static let shared = ChatTemplateManager()
-
-    private let legacyStoreKey = "ChatTemplates"
-    private let legacyMigrationFlagKey = "ChatTemplatesMigratedToStorage"
-    private var cancellables = Set<AnyCancellable>()
-
+    let templateDataArea = ChatTemplateDataAreaBox()
     @Published private(set) var templates: OrderedDictionary<ChatTemplate.ID, ChatTemplate> = [:]
+
+    func replaceTemplates(_ next: OrderedDictionary<ChatTemplate.ID, ChatTemplate>) {
+        templates = next
+    }
 
     private init() {
         reloadFromStorage()
-        migrateLegacyTemplatesIfNeeded()
-        observeSyncNotifications()
     }
 
     func addTemplate(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
-        let record = makeRecord(
-            from: template,
-            existing: nil,
-            sortIndex: sdb.templateNextSortIndex(),
-            shouldMarkModified: false,
-        )
-        sdb.templateSave(record: record)
-        reloadFromStorage()
+        addTemplateInDataArea(template)
     }
 
     @discardableResult
     func importTemplate(from data: Data) throws -> ChatTemplate {
-        let decoder = PropertyListDecoder()
-        var template = try decoder.decode(ChatTemplate.self, from: data)
-
-        // Always treat imports as a new object.
-        // This prevents collisions with existing/soft-deleted records that can make imports appear to succeed but persist nothing.
-        template.id = UUID()
-
+        let file = try ChatTemplateFile.decode(from: data)
+        let template = ChatTemplate(
+            id: UUID(),
+            name: file.name,
+            avatar: file.avatar,
+            prompt: file.prompt,
+            inheritApplicationPrompt: file.inheritApplicationPrompt,
+        )
         addTemplate(template)
         return template
     }
 
     func exportTemplateData(_ template: ChatTemplate) throws -> Data {
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
-        let data = try encoder.encode(template)
-
-        // Validate round-trip decodability.
-        _ = try PropertyListDecoder().decode(ChatTemplate.self, from: data)
-        return data
+        try exportTemplateFileDataInDataArea(template)
     }
 
     func template(for itemIdentifier: ChatTemplate.ID) -> ChatTemplate? {
@@ -70,137 +61,22 @@ class ChatTemplateManager {
 
     func update(_ template: ChatTemplate) {
         assert(Thread.isMainThread)
-        guard let record = sdb.template(with: template.id.uuidString) else {
-            addTemplate(template)
-            return
-        }
-        let updated = makeRecord(
-            from: template,
-            existing: record,
-            sortIndex: record.sortIndex,
-            shouldMarkModified: true,
-        )
-        sdb.templateSave(record: updated)
-        reloadFromStorage()
+        updateTemplateInDataArea(template)
     }
 
     func remove(for itemIdentifier: ChatTemplate.ID) {
         assert(Thread.isMainThread)
-        sdb.templateMarkDelete(identifier: itemIdentifier.uuidString)
-        reloadFromStorage()
+        removeTemplateInDataArea(for: itemIdentifier)
     }
 
     func reorderTemplates(_ orderedIDs: [ChatTemplate.ID]) {
         assert(Thread.isMainThread)
         guard !orderedIDs.isEmpty else { return }
-        sdb.templateReorder(orderedIDs.map(\.uuidString))
-        reloadFromStorage()
+        reorderTemplatesInDataArea(orderedIDs)
     }
 
-    private func reloadFromStorage() {
-        let records = sdb.templateList()
-        let items = records.compactMap { makeTemplate(from: $0) }
-        templates = OrderedDictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-        Logger.model.infoFile("loaded \(templates.count) chat templates from storage")
-    }
-
-    private func makeTemplate(from record: ChatTemplateRecord) -> ChatTemplate {
-        let identifier = UUID(uuidString: record.objectId) ?? UUID()
-        let template = ChatTemplate().with {
-            $0.id = identifier
-            $0.name = record.name
-            $0.avatar = record.avatar
-            $0.prompt = record.prompt
-            $0.inheritApplicationPrompt = record.inheritApplicationPrompt
-        }
-        if identifier.uuidString != record.objectId {
-            let fixedRecord = makeRecord(
-                from: template,
-                existing: record,
-                sortIndex: record.sortIndex,
-                shouldMarkModified: true,
-            )
-            sdb.templateSave(record: fixedRecord)
-        }
-        return template
-    }
-
-    private func observeSyncNotifications() {
-        NotificationCenter.default.publisher(for: SyncEngine.ChatTemplateChanged)
-            .debounce(for: .seconds(1), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.reloadFromStorage()
-            }
-            .store(in: &cancellables)
-
-        NotificationCenter.default.publisher(for: SyncEngine.LocalDataDeleted)
-            .debounce(for: .seconds(1), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.reloadFromStorage()
-            }
-            .store(in: &cancellables)
-    }
-
-    private func makeRecord(
-        from template: ChatTemplate,
-        existing: ChatTemplateRecord?,
-        sortIndex: Double? = nil,
-        creation: Date? = nil,
-        shouldMarkModified: Bool = false,
-    ) -> ChatTemplateRecord {
-        let record = ChatTemplateRecord(
-            deviceId: existing?.deviceId ?? Storage.deviceId,
-            objectId: existing?.objectId ?? template.id.uuidString,
-            name: template.name,
-            avatar: template.avatar,
-            prompt: template.prompt,
-            inheritApplicationPrompt: template.inheritApplicationPrompt,
-            sortIndex: sortIndex ?? existing?.sortIndex ?? sdb.templateNextSortIndex(),
-            creation: creation ?? existing?.creation ?? Date.now,
-        )
-        if shouldMarkModified {
-            record.markModified()
-        }
-        return record
-    }
-
-    private func migrateLegacyTemplatesIfNeeded() {
-        let defaults = UserDefaults.standard
-        guard defaults.bool(forKey: legacyMigrationFlagKey) == false else { return }
-        guard templates.isEmpty else {
-            defaults.set(true, forKey: legacyMigrationFlagKey)
-            defaults.removeObject(forKey: legacyStoreKey)
-            return
-        }
-
-        let data = defaults.data(forKey: legacyStoreKey) ?? Data()
-        guard !data.isEmpty,
-              let decoded = try? PropertyListDecoder().decode(
-                  OrderedDictionary<ChatTemplate.ID, ChatTemplate>.self,
-                  from: data,
-              ),
-              !decoded.isEmpty
-        else {
-            defaults.set(true, forKey: legacyMigrationFlagKey)
-            defaults.removeObject(forKey: legacyStoreKey)
-            return
-        }
-
-        let now = Date.now
-        let records: [ChatTemplateRecord] = decoded.values.enumerated().map { index, template in
-            makeRecord(
-                from: template,
-                existing: nil,
-                sortIndex: Double(index),
-                creation: now,
-                shouldMarkModified: false,
-            )
-        }
-
-        sdb.templateSave(records: records)
-        defaults.set(true, forKey: legacyMigrationFlagKey)
-        defaults.removeObject(forKey: legacyStoreKey)
-        reloadFromStorage()
+    func reloadFromStorage() {
+        reloadFromDataArea()
     }
 
     func createConversationFromTemplate(_ template: ChatTemplate) -> Conversation.ID {
@@ -210,79 +86,58 @@ class ChatTemplateManager {
             $0.update(\.title, to: template.name)
             $0.update(\.shouldAutoRename, to: true)
         }
-
         let session = ConversationSessionManager.shared.session(for: conversation.id)
         defer {
             session.save()
             session.notifyMessagesDidChange()
         }
-
         if !template.prompt.isEmpty {
             if !template.inheritApplicationPrompt {
-                let systemMessages = session.messages.filter { $0.role == .system }
-                for message in systemMessages {
-                    session.delete(messageIdentifier: message.objectId)
-                }
+                for message in session.messages where message.role == .system { session.delete(messageIdentifier: message.objectId) }
             }
-            session.appendNewMessage(role: .system) {
-                $0.update(\.document, to: template.prompt)
-            }
+            session.appendNewMessage(role: .system) { $0.update(\.document, to: template.prompt) }
         }
-
-        session.appendNewMessage(role: .hint) {
-            $0.update(
-                \.document,
-                to: String(localized: "This conversation is based on the template: \(template.name).")
-            )
-        }
-
+        session.appendNewMessage(role: .hint) { $0.update(\.document, to: String(localized: "This conversation is based on the template: \(template.name).")) }
         return conversation.id
     }
 
-    func createTemplateFromConversation(
-        _ conversation: Conversation,
-        model: ModelManager.ModelIdentifier,
-        completion: @escaping (Result<ChatTemplate, Error>) -> Void,
-    ) {
-        deliverOnMainActor(completion) {
-            try await self.generateChatTemplate(from: conversation, using: model)
-        }
+    func createTemplateFromConversation(_ conversation: Conversation, model: ModelManager.ModelIdentifier, completion: @escaping (Result<ChatTemplate, Error>) -> Void) {
+        deliverOnMainActor(completion) { try await self.generateChatTemplate(from: conversation, using: model) }
     }
 
-    /// Runs an async producer and hands its outcome back on the main actor.
-    private func deliverOnMainActor(
-        _ completion: @escaping (Result<ChatTemplate, Error>) -> Void,
-        producing produce: @escaping () async throws -> ChatTemplate,
-    ) {
+    func rewriteTemplate(template: ChatTemplate, request: String, model: ModelManager.ModelIdentifier, completion: @escaping (Result<ChatTemplate, Error>) -> Void) {
+        deliverOnMainActor(completion) { try await self.rewriteTemplate(template: template, request: request, model: model) }
+    }
+
+    private func deliverOnMainActor(_ completion: @escaping (Result<ChatTemplate, Error>) -> Void, producing produce: @escaping () async throws -> ChatTemplate) {
         Task {
             let result: Result<ChatTemplate, Error>
-            do {
-                result = try await .success(produce())
-            } catch {
-                result = .failure(error)
-            }
+            do { result = try await .success(produce()) } catch { result = .failure(error) }
             await MainActor.run { completion(result) }
         }
     }
 
-    func rewriteTemplate(
-        template: ChatTemplate,
-        request: String,
-        model: ModelManager.ModelIdentifier,
-        completion: @escaping (Result<ChatTemplate, Error>) -> Void,
-    ) {
-        deliverOnMainActor(completion) {
-            try await self.rewriteTemplate(template: template, request: request, model: model)
+    static func modelSupportsToolCalls(_ model: ModelManager.ModelIdentifier?) -> Bool {
+        model.map { ModelManager.shared.modelCapabilities(identifier: $0).contains(.tool) } ?? false
+    }
+
+    private static func requireToolCallCapability(of model: ModelManager.ModelIdentifier) throws {
+        guard modelSupportsToolCalls(model) else {
+            throw NSError.localized(String(localized: "This model does not support tool call or no model is selected."), domain: "ChatTemplate")
         }
     }
 
-    private func rewriteTemplate(
-        template: ChatTemplate,
-        request: String,
-        model: ModelManager.ModelIdentifier,
-    ) async throws -> ChatTemplate {
-        try Self.ensureToolCallCapability(of: model)
+    private func inferTemplate(model: ModelManager.ModelIdentifier, system: String, user: String) async throws -> ChatTemplateToolCall.Arguments {
+        // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
+        let response = try await ModelManager.shared.infer(
+            with: model, input: [.system(content: .text(system)), .user(content: .text(user))],
+            tools: [ChatTemplateToolCall.definition],
+        )
+        return try ChatTemplateToolCall.parse(response)
+    }
 
+    private func rewriteTemplate(template: ChatTemplate, request: String, model: ModelManager.ModelIdentifier) async throws -> ChatTemplate {
+        try Self.requireToolCallCapability(of: model)
         let prompt = """
         Modify the following chat template according to the user's request.
 
@@ -300,141 +155,75 @@ class ChatTemplateManager {
         [user request]
         \(request)
         """
-
-        let messages: [ChatRequestBody.Message] = [
-            .system(content: .text("You are a chat template editor. Modify only what the user requests, keeping everything else unchanged. You must call \(ChatTemplateToolCall.name) exactly once with the full resulting template. Do not respond with plain text.")),
-            .user(content: .text(prompt)),
-        ]
-
-        let response = try await ModelManager.shared.infer(
-            with: model,
-            input: messages,
-            tools: [ChatTemplateToolCall.definition],
-            toolChoice: .function(name: ChatTemplateToolCall.name),
+        let arguments = try await inferTemplate(
+            model: model,
+            system: "You are a chat template editor. Modify only what the user requests, keeping everything else unchanged. You must call \(ChatTemplateToolCall.name) exactly once with the full resulting template. Do not respond with plain text.",
+            user: prompt,
         )
-        let arguments = try ChatTemplateToolCall.parse(response)
         return template.with {
             $0.name = arguments.trimmedName
             $0.prompt = arguments.trimmedPrompt
         }
     }
 
-    private func generateChatTemplate(
-        from conversation: Conversation,
-        using model: ModelManager.ModelIdentifier
-    ) async throws -> ChatTemplate {
-        try Self.ensureToolCallCapability(of: model)
-
-        let session = ConversationSessionManager.shared.session(for: conversation.id)
-
-        // Get conversation messages for analysis
-        let userMessages = session.messages.filter { $0.role == .user }
-        let assistantMessages = session.messages.filter { $0.role == .assistant }
-
-        guard !userMessages.isEmpty, !assistantMessages.isEmpty else {
-            throw NSError(
-                domain: "ChatTemplate",
-                code: 1,
-                userInfo: [
-                    NSLocalizedDescriptionKey:
-                        String(localized: "Conversation does not have enough messages to create a template."),
-                ],
-            )
+    private func generateChatTemplate(from conversation: Conversation, using model: ModelManager.ModelIdentifier) async throws -> ChatTemplate {
+        try Self.requireToolCallCapability(of: model)
+        let session = await MainActor.run { ConversationSessionManager.shared.session(for: conversation.id) }
+        // The 6.0 path (step 3, commit 3.5): its file opens off the main thread; read once it is open.
+        await session.waitUntilOpen()
+        let (userDocuments, assistantDocuments, openFailure) = await MainActor.run { () -> ([String], [String], Error?) in
+            if let error = session.engine?.openFailureError(domain: "ChatTemplate") {
+                return ([], [], error)
+            }
+            let users = session.messages.filter { $0.role == .user }.prefix(3).map(\.document)
+            let assistants = session.conversationMessages.filter { $0.role == .assistant }.prefix(3).map(\.document)
+            return (Array(users), Array(assistants), nil)
         }
-
-        // Prepare conversation context
-        let conversationContext = userMessages.prefix(3).map(\.document).joined(separator: "\n\n")
-        let responseContext = assistantMessages.prefix(3).map(\.document).joined(separator: "\n\n")
-
+        if let openFailure { throw openFailure }
+        guard !userDocuments.isEmpty, !assistantDocuments.isEmpty else {
+            throw NSError.localized(String(localized: "Conversation does not have enough messages to create a template."), domain: "ChatTemplate", code: 1)
+        }
         let prompt = """
         \(String(localized: "Analyze the conversation and generate a reusable chat template. Extract the core purpose, create a concise name, suggest an appropriate emoji, and write a system prompt that captures the essence of the conversation pattern."))
 
         [conversation context]
-        \(conversationContext)
+        \(userDocuments.joined(separator: "\n\n"))
 
         [response context]
-        \(responseContext)
+        \(assistantDocuments.joined(separator: "\n\n"))
         """
-
-        let messages: [ChatRequestBody.Message] = [
-            .system(content: .text("You are a chat template generator. Analyze conversations and create reusable templates. You must call \(ChatTemplateToolCall.name) exactly once with the generated template. Do not respond with plain text. Please ensure using user's preferred language inside conversation.")),
-            .user(content: .text(prompt)),
-        ]
-
-        let response = try await ModelManager.shared.infer(
-            with: model,
-            input: messages,
-            tools: [ChatTemplateToolCall.definition],
-            toolChoice: .function(name: ChatTemplateToolCall.name),
+        let arguments = try await inferTemplate(
+            model: model,
+            system: "You are a chat template generator. Analyze conversations and create reusable templates. You must call \(ChatTemplateToolCall.name) exactly once with the generated template. Do not respond with plain text. Please ensure using user's preferred language inside conversation.",
+            user: prompt,
         )
-        let arguments = try ChatTemplateToolCall.parse(response)
-        let emojiData = arguments.trimmedEmoji.textToImage(size: 64)?.pngData() ?? Data()
-
-        return ChatTemplate(
-            name: arguments.trimmedName,
-            avatar: emojiData,
-            prompt: arguments.trimmedPrompt,
-            inheritApplicationPrompt: arguments.inherit_app_prompt ?? true,
-        )
-    }
-
-    static func modelSupportsToolCalls(_ model: ModelManager.ModelIdentifier?) -> Bool {
-        guard let model else { return false }
-        return ModelManager.shared.modelCapabilities(identifier: model).contains(.tool)
-    }
-
-    private static func ensureToolCallCapability(of model: ModelManager.ModelIdentifier) throws {
-        guard modelSupportsToolCalls(model) else {
-            throw NSError(domain: "ChatTemplate", code: -1, userInfo: [
-                NSLocalizedDescriptionKey:
-                    String(localized: "This model does not support tool call or no model is selected."),
-            ])
-        }
+        return ChatTemplate(name: arguments.trimmedName, avatar: arguments.trimmedEmoji.textToImage(size: 64)?.pngData() ?? Data(), prompt: arguments.trimmedPrompt, inheritApplicationPrompt: arguments.inherit_app_prompt ?? true)
     }
 }
 
-// MARK: - Template Tool Call
-
 private enum ChatTemplateToolCall {
     static let name = "save_chat_template"
-
-    static var definition: ChatRequestBody.Tool {
-        .function(
-            name: name,
-            description: "Save the resulting chat template.",
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "name": [
-                        "type": "string",
-                        "description": "Short descriptive name for the template using concise language.",
-                    ],
-                    "emoji": [
-                        "type": "string",
-                        "description": "Single emoji representing the template purpose.",
-                    ],
-                    "prompt": [
-                        "type": "string",
-                        "description": "System prompt that captures the conversation pattern and purpose.",
-                    ],
-                    "inherit_app_prompt": [
-                        "type": "boolean",
-                        "description": "Whether the template should inherit the application-wide system prompt.",
-                    ],
-                ],
-                "required": ["name", "emoji", "prompt", "inherit_app_prompt"],
-                "additionalProperties": false,
+    static let definition: ChatRequestBody.Tool = .function(
+        name: name, description: "Save the resulting chat template.",
+        parameters: [
+            "type": "object",
+            "properties": [
+                "name": ["type": "string", "description": "Short descriptive name for the template using concise language."],
+                "emoji": ["type": "string", "description": "Single emoji representing the template purpose."],
+                "prompt": ["type": "string", "description": "System prompt that captures the conversation pattern and purpose."],
+                "inherit_app_prompt": ["type": "boolean", "description": "Whether the template should inherit the application-wide system prompt."],
             ],
-            strict: true,
-        )
-    }
+            "required": ["name", "emoji", "prompt", "inherit_app_prompt"],
+            "additionalProperties": false,
+        ],
+        strict: true,
+    )
 
     struct Arguments: Decodable {
         let name: String
         let emoji: String?
         let prompt: String
         let inherit_app_prompt: Bool?
-
         var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
         var trimmedEmoji: String { (emoji ?? "🤖").trimmingCharacters(in: .whitespacesAndNewlines) }
         var trimmedPrompt: String { prompt.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -444,14 +233,8 @@ private enum ChatTemplateToolCall {
         guard let call = response.tools.first(where: { $0.name == name }),
               let data = call.args.data(using: .utf8),
               let arguments = try? JSONDecoder().decode(Arguments.self, from: data),
-              !arguments.trimmedName.isEmpty,
-              !arguments.trimmedPrompt.isEmpty
-        else {
-            throw NSError(domain: "ChatTemplate", code: -1, userInfo: [
-                NSLocalizedDescriptionKey:
-                    String(localized: "Failed to extract required information from model response."),
-            ])
-        }
+              !arguments.trimmedName.isEmpty, !arguments.trimmedPrompt.isEmpty
+        else { throw NSError.localized(String(localized: "Failed to extract required information from model response."), domain: "ChatTemplate") }
         return arguments
     }
 }

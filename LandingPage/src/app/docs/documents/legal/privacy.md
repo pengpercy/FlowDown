@@ -9,14 +9,14 @@ FlowDown respects and protects your privacy. This policy explains our principles
 ## Core Privacy Principles
 
 - **No data collection**: we do not upload personal data or usage metrics.
-- **Local storage**: conversations, model configurations, and memories stay on-device. iCloud sync is your choice.
+- **Local storage**: conversations and model configurations stay on-device. iCloud sync is your choice.
 - **Log export**: logs stay on your device unless you export and share them. Remove sensitive info before sharing.
 - **Crash reports**: if you opt into system-level crash sharing, Apple forwards reports; we do not add extra uploads.
 
 ### CloudKit Sync
 
 - iCloud storage is provided by Apple; data is stored in your personal iCloud container with Apple encryption.
-- You can disable **Settings → Data Control → iCloud Sync** anytime. Turning it off stops new uploads; run **Delete iCloud Data** to clear existing cloud data.
+- You can disable **Settings → Data Control → iCloud Sync** anytime. Turning it off stops new uploads; to clear existing cloud data, use **Erase All Data** while sync is on, or **Reset and Delete iCloud Data**, under **Settings → Data → Maintenance**.
 - Operations such as “reset sync state” run locally only; we do not operate developer servers for sync.
 
 ## Support & Diagnostics
@@ -36,7 +36,7 @@ Using enterprise or custom configs may involve transmission risks. We are not re
 
 ### Tool calls & automations
 
-- Built-in tools (calendar, search, location, memory, etc.) run only after the model requests them and you confirm.
+- Built-in tools (calendar, location, etc.) run only after the model requests them and you confirm.
 - MCP integrations connect directly between device and server; we do not proxy or log.
 - Apple Shortcuts intents run locally and follow the same privacy standard as the app.
 

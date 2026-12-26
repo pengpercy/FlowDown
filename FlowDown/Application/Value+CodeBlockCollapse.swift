@@ -25,14 +25,16 @@ enum CodeBlockCollapseSetting {
         annotation: .toggle,
     )
 
+    static var isEnabled = defaultValue
+
     static func subscribeToConfigurableItem() {
         assert(cancellables.isEmpty)
         ConfigurableKit.publisher(forKey: storageKey, type: Bool.self)
             .receive(on: RunLoop.main)
             .sink { input in
                 let enabled = input ?? defaultValue
-                guard CodeBlockCollapse.isEnabled != enabled else { return }
-                CodeBlockCollapse.isEnabled = enabled
+                guard isEnabled != enabled else { return }
+                isEnabled = enabled
                 collapsibilityDidChange.send(enabled)
             }
             .store(in: &cancellables)

@@ -42,13 +42,12 @@ Join our community on [Discord](https://discord.gg/UHKMRyJcgc) for feedback and 
   - **Vision Support**: Interact with vision-capable models.
   - **Audio Support**: Send audio messages to compatible models using attachments.
   - **File Attachments**: Add files and documents to your conversations.
-  - **Web Search**: Grant the AI access to real-time information from the web.
   - **Reusable Templates**: Save and quickly reuse your favorite prompts.
 - **System Integration**:
   - **iCloud Sync**: Seamlessly syncs your conversations, settings, and custom models across all your Apple devices.
   - **Default Translation App**: Set FlowDown as your default translation app for seamless translation workflows.
   - **Shortcuts**: Deep integration with system Shortcuts for automating your workflows.
-  - **Live Activity**: With sound effects enabled (customizable), you can use Live Activity to stream in the background.
+  - **Live Activity**: Follow a streaming reply on the Lock Screen and in the Dynamic Island.
   - **Model Exchange Protocol**: Share and import model configurations easily using the `.fdmodel` file format.
 
 > **Note**: FlowDown is a Zero Data Retention (ZDR) app. While the app collects no data, our website uses anonymous analytics and Cloudflare security protection to maintain service quality.
@@ -71,7 +70,6 @@ The decoupled libraries used to build, or extracted from FlowDown are listed bel
 - [ColorfulX](https://github.com/Lakr233/ColorfulX) - MIT License
 - [ListViewKit](https://github.com/Lakr233/ListViewKit) - MIT License
 - [MarkdownView](https://github.com/Lakr233/MarkdownView) - MIT License
-- [GlyphixTextFx](https://github.com/ktiays/GlyphixTextFx/) - MIT License
 - [LanguageModelChatUI](https://github.com/Lakr233/LanguageModelChatUI) - MIT License
 
 Please note that while the code is open source, the FlowDown name, icon, and artwork are proprietary. For commercial licensing inquiries, please contact us.

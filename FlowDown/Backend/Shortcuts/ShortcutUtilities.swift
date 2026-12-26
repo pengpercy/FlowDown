@@ -1,93 +1,193 @@
 import AppIntents
 import Foundation
+import PDFKit
 import Storage
-import UIKit
+import UniformTypeIdentifiers
 
-enum ShortcutUtilitiesError: LocalizedError {
-    case unableToCreateURL
-    case invalidMessageEncoding
-    case conversationNotFound
-    case conversationHasNoMessages
+extension IntentDialog {
+    static func verbatim(_ text: String) -> IntentDialog { IntentDialog(.init(stringLiteral: text)) }
+}
 
-    var errorDescription: String? {
-        switch self {
-        case .unableToCreateURL:
-            String(localized: "Unable to construct URL.")
-        case .invalidMessageEncoding:
-            String(localized: "Unable to encode the provided message.")
-        case .conversationNotFound:
-            String(localized: "No conversations were found.")
-        case .conversationHasNoMessages:
-            String(localized: "The latest conversation does not contain any messages.")
+enum ShortcutEnvironmentGuard {
+    static func ensureBootstrapped() throws {
+        // A first upgrade waits for "Continue" in the app, and a reset that was closed for an answer, which a shortcut cannot wait for.
+        guard AppEnvironment.isBootstrapped, !DataAreaMigrationCoordinator.shared.isAwaitingFirstUpgradeConfirmation,
+              !ICloudResetRun.holdsWhatIsHere
+        else {
+            throw ShortcutError.appNotReady
         }
+    }
+
+    /// Waits for the conversation list, unless that waits for the person.
+    static func conversationsListed() async throws {
+        while ConversationManager.shared.isListingConversationFiles {
+            try ensureBootstrapped()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        await ConversationManager.shared.conversationFilesListed()
+    }
+}
+
+/// Coordinates deterministic auto-send handoff from `ShowAndSendConversationIntent` to `ChatView`.
+@MainActor
+final class ShortcutPendingSendCoordinator {
+    static let shared = ShortcutPendingSendCoordinator()
+    /// More than one when a send waits for a photo and another conversation is asked to send meanwhile.
+    private var pendingConversationIDs: [Conversation.ID] = []
+    var pendingConversationID: Conversation.ID? { pendingConversationIDs.last }
+
+    private init() {}
+
+    func markPendingSend(for conversationID: Conversation.ID) {
+        pendingConversationIDs.removeAll { $0 == conversationID }
+        pendingConversationIDs.append(conversationID)
+        NotificationCenter.default.post(name: NSNotification.Name("TriggerSendMessage"), object: conversationID)
+    }
+
+    @discardableResult
+    func consumePendingSend(for conversationID: Conversation.ID) -> Bool {
+        guard let index = pendingConversationIDs.firstIndex(of: conversationID) else { return false }
+        pendingConversationIDs.remove(at: index)
+        return true
+    }
+
+    func reset() { pendingConversationIDs = [] }
+}
+
+enum ShortcutFileReader {
+    static let maxTextAttachmentLength = 1_000_000
+
+    static func readData(from file: IntentFile) throws -> Data {
+        if !file.data.isEmpty { return file.data }
+        guard let url = file.fileURL else { return Data() }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        return try Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    static func readNonEmptyData(from file: IntentFile, invalidError: ShortcutError) throws -> Data {
+        guard let data = try? readData(from: file), !data.isEmpty else { throw invalidError }
+        return data
+    }
+
+    static func inferredFileExtension(from file: IntentFile) -> String? {
+        file.fileURL?.pathExtension.nilIfEmpty ?? file.filename.nilIfEmpty.flatMap { ($0 as NSString).pathExtension.nilIfEmpty }
+    }
+
+    static func transcodeAudio(from file: IntentFile, output: AudioTranscoder.OutputFormat) async throws -> AudioTranscoder.Result {
+        let data = try readNonEmptyData(from: file, invalidError: .invalidAudio)
+        do {
+            return try await AudioTranscoder.transcode(data: data, fileExtension: inferredFileExtension(from: file), output: output)
+        } catch {
+            throw ShortcutError.invalidAudio
+        }
+    }
+
+    static func readTextAttachment(from file: IntentFile) throws -> RichEditorView.Object.Attachment {
+        let data = try readNonEmptyData(from: file, invalidError: .invalidAttachment)
+        let name = file.filename.nilIfEmpty ?? file.fileURL?.lastPathComponent.nilIfEmpty ?? String(localized: "Attachment")
+        let ext = inferredFileExtension(from: file)?.lowercased()
+        let isPDF = ext == "pdf" || file.type?.conforms(to: .pdf) == true
+        let decodedText = isPDF
+            ? PDFDocument(data: data)?.string
+            : [String.Encoding.utf8, .utf16, .isoLatin1].lazy.compactMap { String(data: data, encoding: $0) }.first
+        guard let text = decodedText?.nilIfEmpty, text.count <= maxTextAttachmentLength else { throw ShortcutError.invalidAttachment }
+        return RichEditorView.Object.Attachment(
+            type: .text,
+            name: name,
+            previewImage: Data(),
+            imageRepresentation: Data(),
+            textRepresentation: text,
+            storageSuffix: UUID().uuidString + (ext.map { ".\($0)" } ?? ".txt"),
+        )
     }
 }
 
 enum ShortcutUtilities {
     static func latestConversationTranscript() throws -> String {
-        guard let latestConversation = sdb.conversationList().first else {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        guard let latest = ConversationManager.shared.usableConversations.first else {
             throw ShortcutUtilitiesError.conversationNotFound
         }
+        return try conversationTranscript(for: latest)
+    }
 
-        let messages = sdb.listMessages(within: latestConversation.id)
-            .filter { [.user, .assistant].contains($0.role) }
+    static func conversationTranscript(for conversation: Conversation) throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        let messages = ConversationArchive.chatMessages(in: conversation.id)
+        guard !messages.isEmpty else { throw ShortcutUtilitiesError.conversationHasNoMessages }
+        return ConversationArchive.transcript(title: conversation.title, messages: messages)
+    }
 
-        guard !messages.isEmpty else {
-            throw ShortcutUtilitiesError.conversationHasNoMessages
+    static func latestReply(for conversation: Conversation) throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        guard let reply = ConversationArchive.latestReply(in: ConversationArchive.chatMessages(in: conversation.id)) else {
+            throw ShortcutUtilitiesError.conversationHasNoReplies
         }
+        return reply
+    }
 
-        let title = latestConversation.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        var transcript: [String] = []
-        if !title.isEmpty {
-            transcript.append("# \(title)")
+    /// Reads the full transcript of `conversation`, awaiting its `.fdconv` file on the 6.0 data-area path (step 3,
+    /// commit 4; Ato 5757 L3) and falling back to the database on 5.x or pre-6.0 conversations.
+    static func conversationTranscriptAsync(for conversation: Conversation) async throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        if let messages = try await dataAreaMessagesIfNeeded(for: conversation.id) {
+            let chatMessages = messages.filter { ConversationArchive.chatRoles.contains($0.role) }
+            guard !chatMessages.isEmpty else { throw ShortcutUtilitiesError.conversationHasNoMessages }
+            return ConversationArchive.transcript(title: conversation.title, messages: chatMessages)
         }
+        return try conversationTranscript(for: conversation)
+    }
 
-        let formatter = DateFormatter()
-        formatter.locale = .current
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-
-        for message in messages {
-            let role = message.role == .user
-                ? String(localized: "User")
-                : String(localized: "Assistant")
-
-            let timestamp = formatter.string(from: message.creation)
-            var contentParts: [String] = []
-
-            let mainContent = message.document.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !mainContent.isEmpty {
-                contentParts.append(mainContent)
+    /// Reads the latest assistant reply of `conversation`, awaiting its `.fdconv` file on the 6.0 data-area path
+    /// (step 3, commit 4; Ato 5757 L3) and falling back to the database on 5.x or pre-6.0 conversations.
+    static func latestReplyAsync(for conversation: Conversation) async throws -> String {
+        try ShortcutEnvironmentGuard.ensureBootstrapped()
+        if let messages = try await dataAreaMessagesIfNeeded(for: conversation.id) {
+            guard let reply = ConversationArchive.latestReply(in: messages) else {
+                throw ShortcutUtilitiesError.conversationHasNoReplies
             }
-
-            let reasoning = message.reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !reasoning.isEmpty, message.role == .assistant {
-                contentParts.append(String(localized: "(Reasoning) \(reasoning)"))
-            }
-
-            transcript.append("**\(role)** [\(timestamp)]\n\(contentParts.joined(separator: "\n\n"))")
+            return reply
         }
+        return try latestReply(for: conversation)
+    }
 
-        return transcript.joined(separator: "\n\n")
+    private static func dataAreaMessagesIfNeeded(for conversationID: Conversation.ID) async throws -> [Message]? {
+        let session: ConversationSession? = await MainActor.run {
+            let knownInDataArea = ConversationManager.shared.files.known(conversationID) == .described
+            let hasEngine = ConversationSessionManager.shared.cachedSession(for: conversationID)?.engine != nil
+            guard knownInDataArea || hasEngine else { return nil }
+            return ConversationSessionManager.shared.session(for: conversationID)
+        }
+        guard let session else { return nil }
+        await session.waitUntilOpen()
+        return try await MainActor.run { () throws -> [Message]? in
+            guard let engine = session.engine else { return nil }
+            if let openFailure = engine.openFailureError(domain: "ShortcutUtilities") {
+                throw openFailure
+            }
+            // Copies: the caller reads them off the main thread, where a reply may be changing the live rows.
+            return session.conversationMessages.map(FDConvDisplayRows.snapshot(of:))
+        }
     }
 
     static func newConversationURL(initialMessage: String?) throws -> URL {
-        let allowedCharacters = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
-        let messageForEncoding: String = if let initialMessage, !initialMessage.isEmpty {
-            initialMessage
-        } else {
-            " "
-        }
-
-        guard let encodedMessage = messageForEncoding.addingPercentEncoding(withAllowedCharacters: allowedCharacters)
-        else {
-            throw ShortcutUtilitiesError.invalidMessageEncoding
-        }
-
-        guard let url = URL(string: "flowdown://new/\(encodedMessage)") else {
-            throw ShortcutUtilitiesError.unableToCreateURL
-        }
-
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let payload = (initialMessage?.isEmpty == false ? initialMessage : nil) ?? " "
+        guard let encoded = payload.addingPercentEncoding(withAllowedCharacters: allowed) else { throw ShortcutUtilitiesError.invalidMessageEncoding }
+        guard let url = URL(string: "flowdown://new/\(encoded)") else { throw ShortcutUtilitiesError.unableToCreateURL }
         return url
+    }
+
+    static func uniqueNonEmpty(_ values: [String], orThrow error: ShortcutError) throws -> [String] {
+        var ordered: [String] = []
+        var seen: Set<String> = []
+        for value in values {
+            guard let trimmed = value.nilIfEmpty else { continue }
+            let key = trimmed.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            if seen.insert(key).inserted { ordered.append(trimmed) }
+        }
+        guard !ordered.isEmpty else { throw error }
+        return ordered
     }
 }

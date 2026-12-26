@@ -1,44 +1,14 @@
-//
-//  ModelContextServer.swift
-//  Storage
-//
-//  Created by LiBr on 6/29/25.
-//
-
 import Foundation
-import WCDBSwift
 
-public struct StringArrayCodable: ColumnCodable {
+public struct StringArrayCodable: Codable, Equatable, Sendable {
     public let array: [String]
 
-    public init(_ array: [String]) {
-        self.array = array
-    }
-
-    public init?(with value: WCDBSwift.Value) {
-        let data = value.stringValue.data(using: .utf8) ?? Data()
-        guard let array = try? JSONDecoder().decode([String].self, from: data) else {
-            return nil
-        }
-        self.array = array
-    }
-
-    public func archivedValue() -> WCDBSwift.Value {
-        let data = (try? JSONEncoder().encode(array)) ?? Data()
-        return .init(String(data: data, encoding: .utf8) ?? "[]")
-    }
-
-    public static var columnType: WCDBSwift.ColumnType {
-        .text
-    }
+    public init(_ array: [String]) { self.array = array }
 }
 
-public final class ModelContextServer: Identifiable, Codable, TableNamed, TableCodable {
+public final class ModelContextServer: Identifiable, Codable, Equatable, Hashable, TableNamed, Updatable {
     public static let tableName: String = "ModelContextServer"
-
-    public var id: String {
-        objectId
-    }
+    public var id: String { objectId }
 
     public package(set) var objectId: String = UUID().uuidString
     public package(set) var deviceId: String = Storage.deviceId
@@ -55,58 +25,14 @@ public final class ModelContextServer: Identifiable, Codable, TableNamed, TableC
     public package(set) var lastConnected: Date?
     public package(set) var connectionStatus: ConnectionStatus = .disconnected
     public package(set) var capabilities: StringArrayCodable = .init([])
-
     public package(set) var removed: Bool = false
     public package(set) var creation: Date = .now
     public package(set) var modified: Date = .now
 
-    public enum CodingKeys: String, CodingTableKey {
-        public typealias Root = ModelContextServer
-        public static let objectRelationalMapping = TableBinding(CodingKeys.self) {
-            BindColumnConstraint(objectId, isNotNull: true, isUnique: true)
-            BindColumnConstraint(deviceId, isNotNull: true)
-
-            BindColumnConstraint(creation, isNotNull: true)
-            BindColumnConstraint(modified, isNotNull: true)
-            BindColumnConstraint(removed, isNotNull: false, defaultTo: false)
-
-            BindColumnConstraint(name, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(comment, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(type, isNotNull: true, defaultTo: ServerType.http.rawValue)
-            BindColumnConstraint(endpoint, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(header, isNotNull: true, defaultTo: "")
-            BindColumnConstraint(timeout, isNotNull: true, defaultTo: 60)
-            BindColumnConstraint(isEnabled, isNotNull: true, defaultTo: true)
-            BindColumnConstraint(toolsEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(resourcesEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(templateEnabled, isNotNull: true, defaultTo: EnableCodable())
-            BindColumnConstraint(lastConnected, isNotNull: false)
-            BindColumnConstraint(connectionStatus, isNotNull: true, defaultTo: ConnectionStatus.disconnected.rawValue)
-            BindColumnConstraint(capabilities, isNotNull: true, defaultTo: StringArrayCodable([]))
-
-            BindIndex(creation, namedWith: "_creationIndex")
-            BindIndex(modified, namedWith: "_modifiedIndex")
-        }
-
-        case objectId
-        case deviceId
-        case name
-        case comment
-        case type
-        case endpoint
-        case header
-        case timeout
-        case isEnabled
-        case toolsEnabled
-        case templateEnabled
-        case resourcesEnabled
-        case lastConnected
-        case connectionStatus
-        case capabilities
-
-        case removed
-        case creation
-        case modified
+    public enum CodingKeys: String, CodingKey {
+        case objectId, deviceId, name, comment, type, endpoint, header, timeout, isEnabled
+        case toolsEnabled, templateEnabled, resourcesEnabled, lastConnected, connectionStatus
+        case capabilities, removed, creation, modified
     }
 
     public init(
@@ -139,166 +65,118 @@ public final class ModelContextServer: Identifiable, Codable, TableNamed, TableC
         self.capabilities = capabilities
     }
 
+    private struct LegacyV1Payload: Decodable {
+        var id: String
+        var name: String
+        var comment: String
+        var type: ServerType
+        var endpoint: String
+        var header: String
+        var timeout: Int
+        var isEnabled: Bool
+        var toolsEnabled: EnableCodable
+        var resourcesEnabled: EnableCodable
+        var templateEnabled: EnableCodable
+        var lastConnected: Date?
+        var connectionStatus: ConnectionStatus
+        var capabilities: StringArrayCodable
+    }
+
+    private convenience init(fromV1 old: LegacyV1Payload) {
+        self.init(
+            name: old.name, comment: old.comment, type: old.type, endpoint: old.endpoint, header: old.header,
+            timeout: old.timeout, isEnabled: old.isEnabled, toolsEnabled: old.toolsEnabled,
+            resourcesEnabled: old.resourcesEnabled, templateEnabled: old.templateEnabled,
+            lastConnected: old.lastConnected, connectionStatus: old.connectionStatus, capabilities: old.capabilities,
+        )
+        objectId = old.id
+    }
+
     public required init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        objectId = try container.decodeIfPresent(String.self, forKey: .objectId) ?? UUID().uuidString
-        deviceId = try container.decodeIfPresent(String.self, forKey: .deviceId) ?? Storage.deviceId
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
-        comment = try container.decodeIfPresent(String.self, forKey: .comment) ?? ""
-        type = try container.decodeIfPresent(ServerType.self, forKey: .type) ?? .http
-        endpoint = try container.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
-        header = try container.decodeIfPresent(String.self, forKey: .header) ?? ""
-        timeout = try container.decodeIfPresent(Int.self, forKey: .timeout) ?? 60
-        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
-        toolsEnabled = try container.decodeIfPresent(EnableCodable.self, forKey: .toolsEnabled) ?? .init()
-        resourcesEnabled = try container.decodeIfPresent(EnableCodable.self, forKey: .resourcesEnabled) ?? .init()
-        templateEnabled = try container.decodeIfPresent(EnableCodable.self, forKey: .templateEnabled) ?? .init()
-        lastConnected = try container.decodeIfPresent(Date.self, forKey: .lastConnected)
-        connectionStatus = try container.decodeIfPresent(
-            ConnectionStatus.self,
-            forKey: .connectionStatus
-        ) ?? .disconnected
-        capabilities = try container.decodeIfPresent(StringArrayCodable.self, forKey: .capabilities) ?? .init([])
-
-        removed = try container.decodeIfPresent(Bool.self, forKey: .removed) ?? false
-        creation = try container.decodeIfPresent(Date.self, forKey: .creation) ?? Date()
-        modified = try container.decodeIfPresent(Date.self, forKey: .modified) ?? Date()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        objectId = try c.decodeOrDefault(.objectId, default: UUID().uuidString)
+        deviceId = try c.decodeOrDefault(.deviceId, default: Storage.deviceId)
+        name = try c.decodeOrDefault(.name, default: "")
+        comment = try c.decodeOrDefault(.comment, default: "")
+        type = try c.decodeOrDefault(.type, default: .http)
+        endpoint = try c.decodeOrDefault(.endpoint, default: "")
+        header = try c.decodeOrDefault(.header, default: "")
+        timeout = try c.decodeOrDefault(.timeout, default: 60)
+        isEnabled = try c.decodeOrDefault(.isEnabled, default: true)
+        toolsEnabled = try c.decodeOrDefault(.toolsEnabled, default: .init())
+        resourcesEnabled = try c.decodeOrDefault(.resourcesEnabled, default: .init())
+        templateEnabled = try c.decodeOrDefault(.templateEnabled, default: .init())
+        lastConnected = try c.decodeIfPresent(Date.self, forKey: .lastConnected)
+        connectionStatus = try c.decodeOrDefault(.connectionStatus, default: .disconnected)
+        capabilities = try c.decodeOrDefault(.capabilities, default: .init([]))
+        removed = try c.decodeOrDefault(.removed, default: false)
+        creation = try c.decodeOrDefault(.creation, default: Date())
+        modified = try c.decodeOrDefault(.modified, default: Date())
     }
 
-    public func markModified(_ date: Date = .now) {
-        modified = date
+    /// Whether an MCP server with `header` expects a Keychain secret on another device.
+    public static func expectsSecret(header: String) -> Bool {
+        !header.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-    }
-}
-
-extension ModelContextServer: Updatable {
-    @discardableResult
-    public func update<Value: Equatable>(
-        _ keyPath: ReferenceWritableKeyPath<ModelContextServer, Value>,
-        to newValue: Value
-    ) -> Bool {
-        let oldValue = self[keyPath: keyPath]
-        guard oldValue != newValue else { return false }
-        assign(keyPath, to: newValue)
-        return true
+    public func repairEmptyObjectIdIfNeeded() {
+        if objectId.isEmpty { objectId = UUID().uuidString }
     }
 
-    public func assign<Value>(_ keyPath: ReferenceWritableKeyPath<ModelContextServer, Value>, to newValue: Value) {
-        self[keyPath: keyPath] = newValue
-        markModified()
+    /// Returns an independent copy of this MCP server, optionally overriding hydrated/runtime fields.
+    public func clone(
+        header overrideHeader: String? = nil,
+        lastConnected overrideLastConnected: Date?? = nil,
+        connectionStatus overrideStatus: ConnectionStatus? = nil,
+        capabilities overrideCapabilities: StringArrayCodable? = nil,
+    ) -> ModelContextServer {
+        let copy = ModelContextServer(
+            name: name,
+            comment: comment,
+            type: type,
+            endpoint: endpoint,
+            header: overrideHeader ?? header,
+            timeout: timeout,
+            isEnabled: isEnabled,
+            toolsEnabled: toolsEnabled,
+            resourcesEnabled: resourcesEnabled,
+            templateEnabled: templateEnabled,
+            lastConnected: overrideLastConnected ?? lastConnected,
+            connectionStatus: overrideStatus ?? connectionStatus,
+            capabilities: overrideCapabilities ?? capabilities,
+        )
+        copy.objectId = objectId
+        copy.deviceId = deviceId
+        copy.creation = creation
+        copy.modified = modified
+        copy.removed = removed
+        return copy
     }
-}
 
-public extension ModelContextServer {
-    static func decodeCompatible(from data: Data) throws -> ModelContextServer {
+    public func markModified(_ date: Date = .now) { modified = date }
+    public static func == (lhs: ModelContextServer, rhs: ModelContextServer) -> Bool { lhs.objectId == rhs.objectId }
+    public func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    public static func decodeCompatible(from data: Data) throws -> ModelContextServer {
         let decoder = PropertyListDecoder()
-
-        // 尝试旧结构
-        if let old = try? decoder.decode(ModelContextServerV1.self, from: data) {
-            let new = ModelContextServer()
-            new.objectId = old.id
-            new.name = old.name
-            new.comment = old.comment
-            new.type = old.type
-            new.endpoint = old.endpoint
-            new.header = old.header
-            new.timeout = old.timeout
-            new.isEnabled = old.isEnabled
-            new.toolsEnabled = old.toolsEnabled
-            new.resourcesEnabled = old.resourcesEnabled
-            new.templateEnabled = old.templateEnabled
-            new.lastConnected = old.lastConnected
-            new.connectionStatus = old.connectionStatus
-            new.capabilities = old.capabilities
-            return new
+        if let old = try? decoder.decode(LegacyV1Payload.self, from: data) {
+            return ModelContextServer(fromV1: old)
         }
-
         return try decoder.decode(ModelContextServer.self, from: data)
     }
-}
 
-extension ModelContextServer: Equatable {
-    public static func == (lhs: ModelContextServer, rhs: ModelContextServer) -> Bool {
-        lhs.objectId == rhs.objectId
-    }
-}
-
-extension ModelContextServer: Hashable {}
-
-public extension ModelContextServer {
-    enum ServerType: String, Codable, ColumnCodable, Equatable {
+    public enum ServerType: String, Codable, Equatable, Sendable {
         case http
-
-        public init?(with value: WCDBSwift.Value) {
-            let rawValue = value.stringValue
-            self.init(rawValue: rawValue)
-        }
-
-        public func archivedValue() -> WCDBSwift.Value {
-            .init(rawValue)
-        }
-
-        public static var columnType: WCDBSwift.ColumnType {
-            .text
-        }
     }
 
-    enum ConnectionStatus: String, Codable, ColumnCodable, Equatable {
-        case disconnected
-        case connecting
-        case connected
-        case failed
-
-        public init?(with value: WCDBSwift.Value) {
-            let rawValue = value.stringValue
-            self.init(rawValue: rawValue)
-        }
-
-        public func archivedValue() -> WCDBSwift.Value {
-            .init(rawValue)
-        }
-
-        public static var columnType: WCDBSwift.ColumnType {
-            .text
-        }
+    public enum ConnectionStatus: String, Codable, Equatable, Sendable {
+        case disconnected, connecting, connected, failed
     }
-}
 
-public extension ModelContextServer {
-    struct EnableCodable: Codable, ColumnCodable {
-        public init?(with value: WCDBSwift.Value) {
-            let data = value.dataValue
-            guard let object = try? JSONDecoder().decode(EnableCodable.self, from: data) else {
-                return nil
-            }
-            self = object
-        }
-
-        public func archivedValue() -> WCDBSwift.Value {
-            do {
-                let data = try JSONEncoder().encode(self)
-                return .init(data)
-            } catch {
-                assertionFailure("failed to encode ModelContextServer.EnableCodable: \(error)")
-                return .init(Data())
-            }
-        }
-
-        public static var columnType: WCDBSwift.ColumnType {
-            .BLOB
-        }
-
+    public struct EnableCodable: Codable, Equatable, Sendable {
         public var value: [String: Bool] = [:]
 
-        public init() {
-            value = [:]
-        }
-
-        public init(value: [String: Bool]) {
-            self.value = value
-        }
+        public init() { value = [:] }
+        public init(value: [String: Bool]) { self.value = value }
     }
 }

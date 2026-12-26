@@ -1,244 +1,160 @@
-//
-//  QueryCalendarTool.swift
-//  FlowDown
-//
-//  Created on 2/28/25.
-//
-
 import ChatClientKit
 import ConfigurableKit
-import CoreGraphics
 import EventKit
 import Foundation
 
-final class MTQueryCalendarTool: ConfigurableModelTool, @unchecked Sendable {
-    var interfaceName: String {
-        String(localized: "Query Calendar")
+final class MTQueryCalendarTool: CalendarModelTool, @unchecked Sendable {
+    struct Request: Equatable {
+        let startDate: Date
+        let endDate: Date
+        let startIsDateOnly: Bool
+        let endIsDateOnly: Bool
+        let calendarName: String?
+        let query: String?
+        let includeAllDay: Bool
     }
 
-    var definition: ChatRequestBody.Tool {
-        .function(
-            name: "query_calendar_events",
-            description: """
-            Query the user's calendars for a date or range of up to 7 days. Results come back in the user's local time.
-            Convert the user's wording into the date format yourself.
-            """,
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "start_date": [
-                        "type": "string",
-                        "description": "Start date as the user's local calendar date, ISO 8601 (YYYY-MM-DD).",
-                    ],
-                    "end_date": [
-                        "type": "string",
-                        "description": "End date as the user's local calendar date, ISO 8601 (YYYY-MM-DD). Pass an empty string to query only the start date. Max 7 days.",
-                    ],
-                    "include_all_day_events": [
-                        "type": "boolean",
-                        "description": "Include all-day events.",
-                    ],
-                ],
-                "required": ["start_date", "end_date", "include_all_day_events"],
-                "additionalProperties": false,
-            ],
-            strict: true,
-        )
+    var toolName: String { "query_calendar_events" }
+    var toolDescription: String {
+        "Query the user's calendars for events in a date range (up to 365 days; defaults to today through 7 days later).\nResults are in the user's local time and always include the list of available calendars and event IDs for updating or deleting events."
     }
-
+    var parameters: [ModelToolParameter] {
+        [
+            .str("start_date", "Start date or time (default: today). Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("end_date", "End date or time (default: start_date + 7 days, max 365 days). Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("calendar_name", "Filter to one calendar by name (case-insensitive). Omit to search all calendars."),
+            .str("query", "Case-insensitive text filter matching title, location, notes, or URL."),
+            .bool("include_all_day", "Whether to include all-day events (default: true)."),
+        ]
+    }
     static var controlObject: ConfigurableObject {
-        .init(
-            icon: "calendar",
-            title: "Query Calendar",
-            explain: "Allows LLM to read your calendar events.",
-            key: "wiki.qaq.ModelTools.QueryCalendarTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
+        toggleObject("calendar", "Query Calendar", "Allows LLM to read your calendar events.", "wiki.qaq.ModelTools.QueryCalendarTool.enabled")
     }
 
-    var access: ModelToolAccess {
-        .privateData
-    }
-
-    var group: ModelToolGroup? {
-        .calendar
+    func approvalSummary(for arguments: ModelToolArguments) async -> String? {
+        (try? Self.parse(arguments)).map { Self.formatApprovalSummary($0) }
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
-        guard let startDateString = arguments.string("start_date") else {
-            throw ModelToolError.invalidArguments(String(localized: "Invalid input parameters"))
-        }
-
-        let endDateString = arguments.string("end_date")
-        let includeAllDayEvents = arguments["include_all_day_events"] as? Bool ?? true
-
-        let (startDate, endDate) = try Self.queryWindow(
-            start: startDateString,
-            end: endDateString,
-        )
-
-        let access = await CalendarToolsShared.requestAccess()
-        guard access.granted else {
-            let errorMessage = access.error?.localizedDescription ?? "Unknown error"
-            return ModelToolOutput(
-                text: String(
-                    localized: "Calendar access denied: \(errorMessage). Please enable calendar access in Settings."
-                ),
-            )
-        }
-
-        let result = fetchCalendarEvents(
-            startDate: startDate,
-            endDate: endDate,
-            includeAllDayEvents: includeAllDayEvents,
-        )
-        return ModelToolOutput(text: result)
-    }
-
-    /// Turns the model's `YYYY-MM-DD` bounds into a search window of whole
-    /// local days on `calendar`, ending at the midnight after the end date.
-    /// An empty or unparsable end date queries the start date alone.
-    static func queryWindow(
-        start startDateString: String,
-        end endDateString: String?,
-        calendar: Calendar = .current,
-    ) throws -> (start: Date, end: Date) {
-        // The dates name the user's calendar days, so read them in the user's
-        // time zone; ISO8601DateFormatter would otherwise parse them as GMT.
-        let dateFormatter = ISO8601DateFormatter()
-        dateFormatter.formatOptions = [.withFullDate]
-        dateFormatter.timeZone = calendar.timeZone
-
-        guard let startDate = dateFormatter.date(from: startDateString) else {
-            throw ModelToolError.invalidArguments(String(localized: "Invalid start date format. Use YYYY-MM-DD."))
-        }
-
-        let lastDay = endDateString.flatMap { dateFormatter.date(from: $0) } ?? startDate
-        let endDate = calendar.date(byAdding: .day, value: 1, to: lastDay) ?? lastDay
-
-        let components = calendar.dateComponents([.day], from: startDate, to: endDate)
-        if let days = components.day, days > 7 {
-            throw ModelToolError.invalidArguments(String(localized: "Date range cannot exceed 7 days"))
-        }
-
-        return (startDate, endDate)
-    }
-
-    /// The events in the window as Markdown, grouped by day.
-    private func fetchCalendarEvents(
-        startDate: Date,
-        endDate: Date,
-        includeAllDayEvents: Bool,
-    ) -> String {
+        let request = try Self.parse(arguments)
+        try await CalendarToolsShared.requireAccess()
         let eventStore = EKEventStore()
-        let predicate = eventStore.predicateForEvents(withStart: startDate, end: endDate, calendars: nil)
-        let events = eventStore.events(matching: predicate)
-
-        if events.isEmpty {
-            let dateFormatter = DateFormatter()
-            dateFormatter.dateStyle = .medium
-
-            let startDateString = dateFormatter.string(from: startDate)
-            let endDateString = dateFormatter.string(
-                from: Calendar.current.date(byAdding: .day, value: -1, to: endDate) ?? endDate,
-            )
-
-            if startDateString == endDateString {
-                return String(localized: "No events found for \(startDateString).")
+        let selectedCalendar = try CalendarToolsShared.resolveCalendarForQuery(named: request.calendarName, eventStore: eventStore)
+        let catalogLine = CalendarToolsShared.formatCalendarCatalog(CalendarToolsShared.calendarSummaries(in: eventStore))
+        let predicate = eventStore.predicateForEvents(withStart: request.startDate, end: request.endDate, calendars: selectedCalendar.map { [$0] })
+        let filtered = eventStore.events(matching: predicate).filter {
+            (request.includeAllDay || !$0.isAllDay) && Self.matchesQuery(request.query, title: $0.title, location: $0.location, notes: $0.notes, url: $0.url)
+        }
+        if filtered.isEmpty {
+            let fmt = ModelToolDateParser.formatter(dateStyle: .medium, timeStyle: .none)
+            let startText = fmt.string(from: request.startDate)
+            let endText = fmt.string(from: request.endDate)
+            let empty = if request.query != nil || selectedCalendar != nil || !request.includeAllDay {
+                String(localized: "No events found for the specified criteria.")
+            } else if startText == endText {
+                String(localized: "No events found for \(startText).")
             } else {
-                return String(localized: "No events found between \(startDateString) and \(endDateString).")
+                String(localized: "No events found between \(startText) and \(endText).")
             }
+            return ModelToolOutput(text: [catalogLine, "", empty].joined(separator: "\n"))
         }
 
-        let filteredEvents = includeAllDayEvents ? events : events.filter { !$0.isAllDay }
-        if filteredEvents.isEmpty {
-            return String(localized: "No events found for the specified criteria.")
-        }
+        let dayFmt = ModelToolDateParser.formatter(dateStyle: .full, timeStyle: .none)
+        let timeFmt = ModelToolDateParser.formatter(dateStyle: .none, timeStyle: .short)
+        let alertFmt = ModelToolDateParser.formatter(dateStyle: .medium, timeStyle: .short)
+        let byDay = Dictionary(grouping: filtered.filter { $0.startDate != nil }) { Calendar.current.startOfDay(for: $0.startDate!) }
 
-        var eventsByDate: [String: [EKEvent]] = [:]
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.dateStyle = .full
-
-        let timeFormatter = DateFormatter()
-        timeFormatter.timeStyle = .short
-
-        for event in filteredEvents {
-            guard let startDate = event.startDate else { continue }
-            let dateString = dateFormatter.string(from: startDate)
-            eventsByDate[dateString, default: []].append(event)
-        }
-
-        let sortedDates = eventsByDate.keys.sorted { date1, date2 in
-            guard let date1Obj = dateFormatter.date(from: date1),
-                  let date2Obj = dateFormatter.date(from: date2)
-            else {
-                return date1 < date2
-            }
-            return date1Obj < date2Obj
-        }
-
-        var resultBuilder = [String]()
-
-        for dateString in sortedDates {
-            resultBuilder.append("# \(dateString)")
-            resultBuilder.append("")
-
-            let dateEvents = eventsByDate[dateString, default: []]
-            let sortedEvents = dateEvents.sorted { $0.startDate < $1.startDate }
-
-            for event in sortedEvents {
-                let calendar = event.calendar
-                let calendarColor = calendar?.cgColor.map { colorName(from: $0) } ?? "Default"
-
-                var eventString = "- **\(event.title ?? "-")**"
-
+        var lines: [String] = [catalogLine, ""]
+        for day in byDay.keys.sorted() {
+            lines.append("# \(dayFmt.string(from: day))")
+            lines.append("")
+            let sorted = (byDay[day] ?? []).sorted { $0.isAllDay != $1.isAllDay ? $0.isAllDay : ($0.startDate ?? .distantFuture) < ($1.startDate ?? .distantFuture) }
+            for event in sorted {
+                var header = "- **\(CalendarToolsShared.displayTitle(of: event))**"
                 if event.isAllDay {
-                    eventString += " (\(String(localized: "All day")))"
-                } else if let startDate = event.startDate, let endDate = event.endDate {
-                    let startTimeStr = timeFormatter.string(from: startDate)
-                    let endTimeStr = timeFormatter.string(from: endDate)
-                    eventString += " (\(startTimeStr) - \(endTimeStr))"
+                    header += " (\(String(localized: "All day")))"
+                } else if let start = event.startDate, let end = event.endDate {
+                    header += " (\(timeFmt.string(from: start)) - \(timeFmt.string(from: end)))"
                 }
-
-                eventString += " [\(calendar?.title ?? String(localized: "Calendar")): \(calendarColor)]"
-
-                if let location = event.location, !location.isEmpty {
-                    eventString += "\n  📍 \(location)"
+                header += " [\(CalendarToolsShared.displayCalendarName(of: event))]"
+                if let id = event.eventIdentifier, !id.isEmpty { header += " [id: \(id)]" }
+                if event.hasRecurrenceRules { header += " (\(String(localized: "Recurring")))" }
+                lines.append(header)
+                if let location = event.location?.nilIfEmpty { lines.append("  \(String(localized: "Location")): \(location)") }
+                if let notes = event.notes?.nilIfEmpty {
+                    let firstLine = notes.split(whereSeparator: \.isNewline).first.map(String.init) ?? notes
+                    lines.append("  \(String(localized: "Notes")): \(firstLine)")
                 }
-
-                resultBuilder.append(eventString)
-                resultBuilder.append("")
+                if let url = event.url { lines.append("  \(String(localized: "URL")): \(url.absoluteString)") }
+                let alarmTexts = (event.alarms ?? []).compactMap { alarm -> String? in
+                    if let date = alarm.absoluteDate { return alertFmt.string(from: date) }
+                    let mins = Int(round(-alarm.relativeOffset / 60.0))
+                    return mins >= 0 ? CalendarToolsShared.formatAlertMinutes(mins) : nil
+                }
+                if !alarmTexts.isEmpty { lines.append("  \(String(localized: "Alert")): \(alarmTexts.joined(separator: ", "))") }
             }
+            lines.append("")
         }
-
-        return resultBuilder.joined(separator: "\n")
+        return ModelToolOutput(text: lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func colorName(from cgColor: CGColor) -> String {
-        let colorNames: [(components: [Double], name: String)] = [
-            ([1.0, 0.0, 0.0], "red"),
-            ([0.0, 1.0, 0.0], "green"),
-            ([0.0, 0.0, 1.0], "blue"),
-            ([1.0, 1.0, 0.0], "yellow"),
-            ([1.0, 0.0, 1.0], "magenta"),
-            ([0.0, 1.0, 1.0], "cyan"),
-            ([1.0, 0.5, 0.0], "orange"),
-            ([0.5, 0.0, 0.5], "purple"),
-            ([0.5, 0.5, 0.5], "gray"),
-        ]
+    static func parse(_ arguments: ModelToolArguments, now: Date = .now, calendar: Calendar = .current) throws -> Request {
+        try arguments.requireObject()
+        let window = try queryWindowDetails(start: arguments.nonEmptyString("start_date"), end: arguments.nonEmptyString("end_date"), now: now, calendar: calendar)
+        let allDayKey = arguments.hasKey("include_all_day") ? "include_all_day" : "include_all_day_events"
+        let includeAllDay = try arguments.presentBool(allDayKey, error: String(localized: "include_all_day must be a boolean.")) ?? true
+        return Request(
+            startDate: window.start, endDate: window.end, startIsDateOnly: window.startIsDateOnly, endIsDateOnly: window.endIsDateOnly,
+            calendarName: arguments.nonEmptyString("calendar_name"), query: arguments.nonEmptyString("query"), includeAllDay: includeAllDay,
+        )
+    }
 
-        guard let components = cgColor.components, cgColor.numberOfComponents == 4 else {
-            return String(localized: "Default")
+    static func queryWindow(start startDateString: String?, end endDateString: String?, now: Date = .now, calendar: Calendar = .current) throws -> (start: Date, end: Date) {
+        let details = try queryWindowDetails(start: startDateString, end: endDateString, now: now, calendar: calendar)
+        return (details.start, details.end)
+    }
+
+    private static func queryWindowDetails(
+        start startDateString: String?,
+        end endDateString: String?,
+        now: Date,
+        calendar: Calendar,
+    ) throws -> (start: Date, end: Date, startIsDateOnly: Bool, endIsDateOnly: Bool) {
+        let parsedStart = try startDateString?.nilIfEmpty.map { try ModelToolDateParser.require($0, field: "start_date", calendar: calendar) }
+        let startIsDateOnly = parsedStart?.isDateOnly ?? true
+        let startDate = parsedStart.map { $0.isDateOnly ? calendar.startOfDay(for: $0.date) : $0.date } ?? calendar.startOfDay(for: now)
+        let endDate: Date
+        let endIsDateOnly: Bool
+        if let trimmedEnd = endDateString?.nilIfEmpty {
+            let parsedEnd = try ModelToolDateParser.require(trimmedEnd, field: "end_date", calendar: calendar)
+            guard let resolvedEnd = ModelToolDateParser.localDayInclusiveEnd(from: trimmedEnd, calendar: calendar) else {
+                throw ModelToolDateParser.invalidDateError(field: "end_date")
+            }
+            endDate = resolvedEnd
+            endIsDateOnly = parsedEnd.isDateOnly
+        } else {
+            let plusSeven = calendar.date(byAdding: .day, value: 7, to: startDate) ?? startDate
+            endDate = startIsDateOnly ? Date(timeIntervalSinceReferenceDate: plusSeven.timeIntervalSinceReferenceDate.nextDown) : plusSeven
+            endIsDateOnly = startIsDateOnly
         }
+        if endDate < startDate { throw ModelToolError.invalidArguments(String(localized: "end_date must be on or after start_date.")) }
+        if (calendar.dateComponents([.day], from: startDate, to: endDate).day ?? 0) > 365 {
+            throw ModelToolError.invalidArguments(String(localized: "Date range cannot exceed 365 days."))
+        }
+        return (startDate, endDate, startIsDateOnly, endIsDateOnly)
+    }
 
-        let r = round(components[0] * 10) / 10
-        let g = round(components[1] * 10) / 10
-        let b = round(components[2] * 10) / 10
+    static func matchesQuery(_ query: String?, title: String?, location: String?, notes: String?, url: URL?) -> Bool {
+        EventKitToolsShared.matchesQuery(query, fields: [title, location, notes, url?.absoluteString])
+    }
 
-        return colorNames.first {
-            abs(r - $0.components[0]) < 0.2 && abs(g - $0.components[1]) < 0.2 && abs(b - $0.components[2]) < 0.2
-        }?.name ?? String(localized: "Custom Tag Color")
+    static func formatApprovalSummary(_ request: Request, calendar: Calendar = .current, locale: Locale = .current) -> String {
+        let startText = ModelToolDateParser.formatDisplayDate(request.startDate, isDateOnly: request.startIsDateOnly, locale: locale, timeZone: calendar.timeZone)
+        let endText = ModelToolDateParser.formatDisplayDate(request.endDate, isDateOnly: request.endIsDateOnly, locale: locale, timeZone: calendar.timeZone)
+        var lines = [startText == endText ? String(localized: "Date: \(startText)") : String(localized: "Range: \(startText) - \(endText)")]
+        if let calendarName = request.calendarName { lines.append(String(localized: "Calendar: \(calendarName)")) }
+        if let query = request.query { lines.append(String(localized: "Search: \(query)")) }
+        if !request.includeAllDay { lines.append(String(localized: "All-day events excluded")) }
+        return lines.joined(separator: "\n")
     }
 }

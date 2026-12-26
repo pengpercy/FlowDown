@@ -1,318 +1,316 @@
-//
-//  TranslationProviderModel.swift
-//  FlowDown
-//
-//  Created by qaq on 13/12/2025.
-//
-
 import ChatClientKit
 import Combine
+import Foundation
+import FoundationModels
 @preconcurrency import Storage
-import SwiftUI
+
+#if compiler(>=6.4)
+    @available(iOS 27.0, macOS 27.0, macCatalyst 27.0, *)
+    @Generable(description: "Structured translation output containing ordered source and translated segments.")
+    private struct GeneratedTranslationBatch {
+        @Guide(description: "Ordered list of {input, translated} segments corresponding to the source text.")
+        var segments: [GeneratedTranslationSegment]
+    }
+
+    @available(iOS 27.0, macOS 27.0, macCatalyst 27.0, *)
+    @Generable(description: "A single translated segment pairing source text with its translation.")
+    private struct GeneratedTranslationSegment {
+        @Guide(description: "The source segment text.") var input: String
+        @Guide(description: "The translated segment text.") var translated: String
+    }
+#endif
 
 @MainActor
 final class TranslationProviderModel: ObservableObject {
-    private static let outputTranslationToolName = "output_translation"
+    @MainActor
+    final class ErrorState: ObservableObject {
+        @Published private(set) var message: String?
+        fileprivate func update(_ error: Error?) {
+            let next = error?.localizedDescription
+            if message != next { message = next }
+        }
+    }
 
-    @Published private(set) var translationPlainResult: String = ""
+    typealias ServiceFactory = (TranslationModelOption) throws -> any ChatService
+    typealias AdditionalPromptProvider = () -> String
+    typealias StructuredTranslationProvider = () -> Bool
+
+    static let outputTranslationToolName = "output_translation"
+    static let outputTranslationTool: ChatRequestBody.Tool = .function(
+        name: outputTranslationToolName,
+        description: "Outputs translated chunks as structured segments.\nYou must deliver every translation chunk through this tool as ordered {input, translated} pairs.",
+        parameters: [
+            "type": "object", "additionalProperties": false, "required": ["segments"],
+            "properties": ["segments": [
+                "type": "array", "description": "Ordered list of {input, translated} segments corresponding to the source text.",
+                "items": [
+                    "type": "object", "additionalProperties": false, "required": ["input", "translated"],
+                    "properties": [
+                        "input": ["type": "string", "description": "The source segment text."],
+                        "translated": ["type": "string", "description": "The translated segment text."],
+                    ],
+                ],
+            ]],
+        ],
+        strict: true
+    )
+
+    let errorState = ErrorState()
+    let stateDidChange = PassthroughSubject<Void, Never>()
+    @Published private(set) var translationPlainResult = ""
     @Published private(set) var translationSegmentedResult: [TranslationSegment] = []
-    @Published private(set) var translationError: Error?
-    @Published private(set) var isTranslating: Bool = false
+    @Published private(set) var translationError: Error? { didSet { errorState.update(translationError) } }
+    @Published private(set) var isTranslating = false
+    @Published private(set) var activeModeIsStructured = false
+    @Published private(set) var translationRevision = 0
 
-    /// The translation to copy, falling back to the segments when the model replied only through the tool call.
     var copyableResult: String {
-        if !translationPlainResult.isEmpty { return translationPlainResult }
-        return translationSegmentedResult.map(\.translated).joined(separator: "\n")
+        activeModeIsStructured || !translationSegmentedResult.isEmpty
+            ? translationSegmentedResult.map(\.translated).joined(separator: "\n")
+            : translationPlainResult
     }
 
+    private let serviceFactory: ServiceFactory?
+    private let eventSourceFactory: (any EventSourceProducing)?
+    private let additionalPromptProvider: AdditionalPromptProvider
+    private let structuredTranslationProvider: StructuredTranslationProvider
     private var translationTask: Task<Void, Never>?
+    private var segmentAccumulator = TranslationSegmentStreamAccumulator()
 
-    deinit {
-        translationTask?.cancel()
+    init(
+        serviceFactory: ServiceFactory? = nil, eventSourceFactory: (any EventSourceProducing)? = nil,
+        additionalPromptProvider: AdditionalPromptProvider? = nil, structuredTranslationProvider: StructuredTranslationProvider? = nil
+    ) {
+        self.serviceFactory = serviceFactory
+        self.eventSourceFactory = eventSourceFactory
+        self.additionalPromptProvider = additionalPromptProvider ?? { AppGroup.readText(from: AppGroup.sharedAdditionalPromptURL) }
+        self.structuredTranslationProvider = structuredTranslationProvider ?? { readSharedStructuredTranslationEnabled() }
     }
 
-    func translate(
-        inputText: String,
-        model: CloudModel,
-        language: String,
-    ) {
+    deinit { translationTask?.cancel() }
+
+    func translate(inputText: String, model: TranslationModelOption, language: String, structured: Bool? = nil) {
         translationTask?.cancel()
-        isTranslating = true
-        translationError = nil
+        let useStructured = (structured ?? structuredTranslationProvider()) && model.supportsTools
+        activeModeIsStructured = useStructured
+        translationRevision += 1
+        let revision = translationRevision
+        (isTranslating, translationError, translationPlainResult, translationSegmentedResult, segmentAccumulator) = (true, nil, "", [], .init())
+        stateDidChange.send()
 
         translationTask = Task { [weak self] in
             guard let self else { return }
-
             do {
-                try await runTranslation(
-                    inputText: inputText,
-                    model: model,
-                    language: language,
-                )
+                try await runTranslation(inputText: inputText, model: model, language: language, useStructured: useStructured, revision: revision)
             } catch {
-                if !Task.isCancelled {
-                    translationError = error
-                }
+                if !Task.isCancelled, !(error is CancellationError) { translationError = Self.mappedError(for: error, model: model) }
             }
-
-            // A cancelled task has already been replaced, so it must not touch the successor's handle.
-            if !Task.isCancelled {
-                isTranslating = false
-                translationTask = nil
+            if !Task.isCancelled, revision == translationRevision {
+                (isTranslating, translationTask) = (false, nil)
+                stateDidChange.send()
             }
         }
     }
 
-    private func runTranslation(
-        inputText: String,
-        model: CloudModel,
-        language: String,
-    ) async throws {
-        let endpoint = resolveEndpointComponents(from: model.endpoint)
-        let body = try resolveBodyFields(model.bodyFields)
-        let service = makeChatService(model: model, endpoint: endpoint, body: body)
+    func waitForCurrentTranslation() async { await translationTask?.value }
 
-        var messages: [ChatRequestBody.Message] = []
-
-        // Keep every instruction in one leading message: the request skips the system-message
-        // merging sanitizer, and some chat templates accept a system message only at the start.
-        var instruction =
-            """
-            You are a professional translator. Your task is to translate the input text into \(language).
-
-            Strict Rules:
-            1. **Line-by-Line Correspondence**: The translated output must have exactly the same number of lines as the source text. Do not merge or split lines.
-            2. **Pure Output**: Output ONLY the translated result. No explanations, no "Here is the translation", no quotes.
-            3. **Plain Text**: Do NOT use Markdown, XML tags, or any special formatting.
-            4. **Empty Lines**: If a specific line in the source is empty, keep it empty in the translation.
-
-            The text to translate will be provided as the user message.
-            """
-
-        // Read on every request so an edit made in the app applies without relaunching the extension.
-        // It goes before the tool instruction so the tool protocol stays the last instruction.
-        let additional = additionalPrompt()
-        if !additional.isEmpty {
-            instruction += "\n\n" + additional
+    private func runTranslation(inputText: String, model: TranslationModelOption, language: String, useStructured: Bool, revision: Int) async throws {
+        if serviceFactory == nil, model == .privateCloudCompute, useStructured {
+            #if compiler(>=6.4)
+                if #available(iOS 27.0, macCatalyst 27.0, *) {
+                    try await runPrivateCloudComputeStructuredTranslation(inputText: inputText, language: language, revision: revision)
+                    return
+                }
+            #endif
+            throw PrivateCloudComputeUnavailableError(reason: .operatingSystemTooOld)
         }
 
-        var tools: [ChatRequestBody.Tool] = []
-        if model.capabilities.contains(.tool) {
-            tools.append(outputTranslationTool)
-
-            let toolInstruction =
-                """
-                IMPORTANT: Tools are available, do BOTH steps below.
-
-                Step 1: Output the full translation as normal assistant text (streaming is allowed).
-                - The output must preserve the exact number of lines from the input.
-                - Output ONLY the translated result. No explanations, no quotes.
-
-                Step 2: After finishing the translation text, call the tool `\(Self.outputTranslationToolName)` exactly once.
-                - Provide the structured segments in `segments`.
-                - Each segment must correspond to exactly one line in the input (including empty lines).
-                - The number of segments MUST equal the number of input lines.
-                - Do not add any extra assistant text after the tool call.
-                """
-            instruction += "\n\n" + toolInstruction
-        }
-
-        if model.capabilities.contains(.developerRole) {
-            messages.append(.developer(content: .text(instruction)))
-        } else {
-            messages.append(.system(content: .text(instruction)))
-        }
-
-        messages.append(.user(content: .parts([.text(inputText)])))
-
-        let request = ChatRequestBody(
-            model: model.model_identifier,
-            messages: messages,
-            stream: true,
-            tools: tools.isEmpty ? nil : tools,
-        )
-
-        translationPlainResult = ""
-        translationSegmentedResult = []
-
-        struct OutputTranslationToolPayload: Decodable {
-            struct Segment: Decodable {
-                let input: String
-                let translated: String
-            }
-
-            let segments: [Segment]
-        }
-
-        let stream = try await service.streamingChat(body: request)
+        let service = try makeChatService(for: model, useStructured: useStructured, revision: revision)
+        let request = makeRequestBody(inputText: inputText, model: model, language: language, useStructured: useStructured)
         var receivedReasoning = false
-
-        for try await chunk in stream {
-            if Task.isCancelled { return }
-
+        for try await chunk in try await service.streamingChat(body: request) {
+            if Task.isCancelled || revision != translationRevision { return }
             switch chunk {
             case let .reasoning(value):
-                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    receivedReasoning = true
-                }
-            case let .text(value):
+                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { receivedReasoning = true }
+            case let .text(value) where !useStructured && !value.isEmpty:
                 translationPlainResult += value
-            case let .tool(call):
-                guard call.name.lowercased() == Self.outputTranslationToolName,
-                      let payload = try? JSONDecoder().decode(
-                          OutputTranslationToolPayload.self,
-                          from: Data(call.args.utf8),
-                      )
-                else { break }
-                translationSegmentedResult = payload.segments.map {
-                    TranslationSegment(
-                        input: $0.input,
-                        translated: $0.translated,
-                    )
+                stateDidChange.send()
+            case let .tool(call) where useStructured && call.name.lowercased() == Self.outputTranslationToolName:
+                if segmentAccumulator.reconcile(callID: call.id, arguments: call.args) {
+                    translationSegmentedResult = segmentAccumulator.segments
+                    stateDidChange.send()
                 }
-            default:
-                break
+            default: break
             }
         }
-        if Task.isCancelled { return }
-
-        var normalizedPlain = translationPlainResult.trimmingCharacters(in: .whitespacesAndNewlines)
+        if Task.isCancelled || revision != translationRevision { return }
+        if useStructured {
+            guard !translationSegmentedResult.isEmpty else {
+                throw Self.makeTranslationError(code: -2, service: service, fallback: String(localized: "The model did not return structured translation chunks."))
+            }
+            return
+        }
+        var normalized = translationPlainResult.trimmingCharacters(in: .whitespacesAndNewlines)
         for terminator in ChatClientConstants.additionalTerminatingTokens {
-            while normalizedPlain.hasSuffix(terminator) {
-                normalizedPlain.removeLast(terminator.count)
+            while normalized.hasSuffix(terminator) { normalized.removeLast(terminator.count) }
+        }
+        normalized = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        if translationPlainResult != normalized {
+            translationPlainResult = normalized
+            stateDidChange.send()
+        }
+        if normalized.isEmpty, !receivedReasoning {
+            throw Self.makeTranslationError(code: -1, service: service, fallback: String(localized: "Failed to generate text."))
+        }
+    }
+
+    #if compiler(>=6.4)
+        @available(iOS 27.0, macCatalyst 27.0, *)
+        private func runPrivateCloudComputeStructuredTranslation(inputText: String, language: String, revision: Int) async throws {
+            let pccModel = PrivateCloudComputeModel.shared
+            if case let .unavailable(reason) = pccModel.availabilityState { throw PrivateCloudComputeUnavailableError(reason: reason) }
+            let instructions = makeBaseInstruction(language: language, bodyRules: "Preserve any Markdown formatting in the source text. The text to translate will be provided as the user message.")
+                + "\n\nIMPORTANT: Provide ordered `{input, translated}` pairs in `segments` corresponding to the source chunks or lines, preserving any Markdown formatting inside both fields."
+            let session = LanguageModelSession(model: pccModel.languageModel, instructions: instructions)
+            let stream = session.streamResponse(
+                to: inputText, generating: GeneratedTranslationBatch.self, options: GenerationOptions(),
+                contextOptions: ContextOptions(includeSchemaInPrompt: true, reasoningLevel: .deep)
+            )
+            var segmentIDs: [UUID] = []
+            for try await snapshot in stream {
+                if Task.isCancelled || revision != translationRevision { return }
+                let partials = snapshot.content.segments ?? []
+                while segmentIDs.count < partials.count { segmentIDs.append(UUID()) }
+                let updated: [TranslationSegment] = partials.enumerated().compactMap { i, p in
+                    let (input, translated) = (p.input ?? "", p.translated ?? "")
+                    return input.isEmpty && translated.isEmpty ? nil : TranslationSegment(id: segmentIDs[i], input: input, translated: translated)
+                }
+                if updated != translationSegmentedResult {
+                    translationSegmentedResult = updated
+                    stateDidChange.send()
+                }
+            }
+            if Task.isCancelled || revision != translationRevision { return }
+            guard !translationSegmentedResult.isEmpty else {
+                throw NSError(domain: "Translation", code: -2, userInfo: [NSLocalizedDescriptionKey: String(localized: "The model did not return structured translation chunks.")])
             }
         }
-        normalizedPlain = normalizedPlain.trimmingCharacters(in: .whitespacesAndNewlines)
-        translationPlainResult = normalizedPlain
+    #endif
 
-        if normalizedPlain.isEmpty,
-           !receivedReasoning,
-           translationSegmentedResult.isEmpty
-        {
-            let collected = service.collectedErrors?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let message = collected.isEmpty ? String(localized: "Failed to generate text.") : collected
-            throw NSError(
-                domain: "Translation",
-                code: -1,
-                userInfo: [NSLocalizedDescriptionKey: message],
-            )
+    private func applyStreamedToolEvents(_ events: [ToolCallStreamEvent], forRevision revision: Int) {
+        guard revision == translationRevision, isTranslating else { return }
+        if events.reduce(false, { segmentAccumulator.consume($1) || $0 }) {
+            translationSegmentedResult = segmentAccumulator.segments
+            stateDidChange.send()
         }
     }
 
-    private func makeChatService(
-        model: CloudModel,
-        endpoint: (baseURL: String?, path: String?),
-        body: [String: Any],
-    ) -> any ChatService {
-        var dependencies = RemoteClientDependencies.live
-        dependencies.requestSanitizer = EmptyRequestSanitizer()
+    private static func makeTranslationError(code: Int, service: any ChatService, fallback: String) -> NSError {
+        let collected = service.collectedErrors?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return NSError(domain: "Translation", code: code, userInfo: [NSLocalizedDescriptionKey: collected.isEmpty ? fallback : collected])
+    }
 
-        return switch model.response_format {
-        case .chatCompletions:
-            RemoteCompletionsChatClient(
-                model: model.model_identifier,
-                baseURL: endpoint.baseURL,
-                path: endpoint.path,
-                apiKey: model.token,
-                additionalHeaders: model.headers,
-                additionalBodyField: body,
-                dependencies: dependencies,
-            )
-        case .responses:
-            RemoteResponsesChatClient(
-                model: model.model_identifier,
-                baseURL: endpoint.baseURL,
-                path: endpoint.path,
-                apiKey: model.token,
-                additionalHeaders: model.headers,
-                additionalBodyField: body,
-                dependencies: dependencies,
-            )
+    private func makeBaseInstruction(language: String, bodyRules: String) -> String {
+        var instruction = "You are a professional translator. Your task is to translate the input text into \(language).\n\n\(bodyRules)"
+        let additional = additionalPromptProvider()
+        if !additional.isEmpty { instruction += "\n\n" + additional }
+        return instruction
+    }
+
+    func makeRequestBody(inputText: String, model: TranslationModelOption, language: String, useStructured: Bool) -> ChatRequestBody {
+        let bodyRules = useStructured
+            ? "Preserve any Markdown formatting in the source text. The text to translate will be provided as the user message."
+            : "Strict Rules:\n1. **Pure Output**: Output ONLY the translated result. Do not include explanations, preambles, quotes, or the original source text.\n2. **Preserve Structure & Formatting**: Preserve the line structure, empty lines, and any Markdown formatting from the source text.\n\nThe text to translate will be provided as the user message."
+        var instruction = makeBaseInstruction(language: language, bodyRules: bodyRules)
+        if useStructured {
+            instruction += "\n\nIMPORTANT: Structured translation mode is enabled.\n- Do NOT output normal assistant text before or after tool calls.\n- You MUST output EVERY translation chunk strictly by calling the tool `\(Self.outputTranslationToolName)`.\n- Provide ordered `{input, translated}` pairs in `segments` corresponding to the source chunks or lines, preserving any Markdown formatting inside both fields."
         }
-    }
-
-    /// The Additional Prompt the app shares through the app group, or an empty string when none is set.
-    private func additionalPrompt() -> String {
-        guard let url = AppGroup.sharedAdditionalPromptURL,
-              let data = try? Data(contentsOf: url)
-        else { return "" }
-        return String(decoding: data, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var outputTranslationTool: ChatRequestBody.Tool {
-        .function(
-            name: Self.outputTranslationToolName,
-            description: """
-            Outputs the translation as structured segments.
-
-            Use this tool AFTER streaming the full translation as assistant text.
-            The segments must be line-by-line and preserve the exact number of lines from the source.
-
-            You must use this tool.
-            """,
-            parameters: [
-                "type": "object",
-                "additionalProperties": false,
-                "properties": [
-                    "segments": [
-                        "type": "array",
-                        "description": "Structured segments (line-by-line). Must preserve the exact number of lines from the source.",
-                        "items": [
-                            "type": "object",
-                            "additionalProperties": false,
-                            "properties": [
-                                "input": [
-                                    "type": "string",
-                                    "description": "The source segment text.",
-                                ],
-                                "translated": [
-                                    "type": "string",
-                                    "description": "The translated segment text.",
-                                ],
-                            ],
-                            "required": ["input", "translated"],
-                        ],
-                    ],
-                ],
-                "required": ["segments"],
-            ],
-            strict: true,
+        let leading: ChatRequestBody.Message = model.usesDeveloperRole ? .developer(content: .text(instruction)) : .system(content: .text(instruction))
+        return ChatRequestBody(
+            model: model.requestModelIdentifier, messages: [leading, .user(content: .parts([.text(inputText)]))],
+            stream: true, tools: useStructured ? [Self.outputTranslationTool] : nil,
+            toolChoice: useStructured ? .function(name: Self.outputTranslationToolName) : nil
         )
+    }
+
+    nonisolated static func decodeTranslationSegments(from arguments: String) -> [TranslationSegment] {
+        struct SegmentPayload: Decodable { let input, translated: String }
+        struct BatchPayload: Decodable { let segments: [SegmentPayload] }
+        let (data, decoder) = (Data(arguments.utf8), JSONDecoder())
+        if let batch = try? decoder.decode(BatchPayload.self, from: data) {
+            return batch.segments.map { TranslationSegment(input: $0.input, translated: $0.translated) }
+        }
+        if let single = try? decoder.decode(SegmentPayload.self, from: data) {
+            return [TranslationSegment(input: single.input, translated: single.translated)]
+        }
+        return []
+    }
+
+    static func mappedError(
+        for error: Error, model: TranslationModelOption, appleIntelligenceDisabled: Bool? = nil,
+        formatTime: (Date) -> String = { PrivateCloudComputePresentation.formatResetTime($0) }
+    ) -> Error {
+        guard model.isPrivateCloudCompute, let failure = privateCloudComputeFailure(from: error) else { return error }
+        let disabled = appleIntelligenceDisabled ?? isAppleIntelligenceDisabled()
+        return NSError(domain: "Translation.PrivateCloudCompute", code: -1, userInfo: [NSLocalizedDescriptionKey: PrivateCloudComputePresentation.failureText(for: failure, appleIntelligenceDisabled: disabled, formatTime: formatTime)])
+    }
+
+    static func privateCloudComputeFailure(from error: Error) -> PrivateCloudComputeFailure? {
+        if let error = error as? PrivateCloudComputeUnavailableError { return .unavailable(error.reason) }
+        #if compiler(>=6.4)
+            if #available(iOS 27.0, macCatalyst 27.0, *) { return PrivateCloudComputeModel.failure(from: error) }
+        #endif
+        return nil
+    }
+
+    private static func isAppleIntelligenceDisabled() -> Bool {
+        if #available(iOS 26.0, macCatalyst 26.0, *) { return SystemLanguageModel.default.availability == .unavailable(.appleIntelligenceNotEnabled) }
+        return false
+    }
+
+    private func makeChatService(for model: TranslationModelOption, useStructured: Bool, revision: Int) throws -> any ChatService {
+        if let serviceFactory { return try serviceFactory(model) }
+        switch model {
+        case .privateCloudCompute:
+            #if compiler(>=6.4)
+                if #available(iOS 27.0, macCatalyst 27.0, *) { return PrivateCloudComputeChatClient(configuration: .init(reasoningDepth: .deep)) }
+            #endif
+            throw PrivateCloudComputeUnavailableError(reason: .operatingSystemTooOld)
+        case let .cloud(cloudModel):
+            let endpoint = resolveEndpointComponents(from: cloudModel.endpoint)
+            let body = try resolveBodyFields(cloudModel.bodyFields)
+            var dependencies = RemoteClientDependencies.live
+            dependencies.requestSanitizer = EmptyRequestSanitizer()
+            let base = eventSourceFactory ?? dependencies.eventSourceFactory
+            dependencies.eventSourceFactory = useStructured
+                ? ToolCallArgumentTapEventSourceFactory(base: base, targetToolName: Self.outputTranslationToolName) { [weak self] events in
+                    await self?.applyStreamedToolEvents(events, forRevision: revision)
+                }
+                : base
+            return switch cloudModel.response_format {
+            case .chatCompletions:
+                RemoteCompletionsChatClient(model: cloudModel.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: cloudModel.token, additionalHeaders: cloudModel.headers, additionalBodyField: body, dependencies: dependencies)
+            case .responses:
+                RemoteResponsesChatClient(model: cloudModel.model_identifier, baseURL: endpoint.baseURL, path: endpoint.path, apiKey: cloudModel.token, additionalHeaders: cloudModel.headers, additionalBodyField: body, dependencies: dependencies)
+            }
+        }
     }
 
     private func resolveBodyFields(_ input: String) throws -> [String: Any] {
         if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [:] }
-        let object = try JSONSerialization.jsonObject(with: Data(input.utf8))
-        guard let dictionary = object as? [String: Any] else {
-            throw URLError(.unknown)
-        }
+        guard let dictionary = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] else { throw URLError(.unknown) }
         return dictionary
     }
 
     private func resolveEndpointComponents(from endpoint: String) -> (baseURL: String?, path: String?) {
-        guard !endpoint.isEmpty,
-              let components = URLComponents(string: endpoint),
-              components.host != nil
-        else {
+        guard !endpoint.isEmpty, let components = URLComponents(string: endpoint), components.host != nil else {
             return (endpoint.isEmpty ? nil : endpoint, endpoint.isEmpty ? nil : "/")
         }
-
-        var baseComponents = URLComponents()
-        baseComponents.scheme = components.scheme
-        baseComponents.user = components.user
-        baseComponents.password = components.password
-        baseComponents.host = components.host
-        baseComponents.port = components.port
-        let baseURL = baseComponents.string
-
-        var pathComponents = URLComponents()
+        var (base, path) = (URLComponents(), URLComponents())
+        (base.scheme, base.user, base.password, base.host, base.port) = (components.scheme, components.user, components.password, components.host, components.port)
         let pathValue = components.path.isEmpty ? "/" : components.path
-        pathComponents.path = pathValue
-        pathComponents.queryItems = components.queryItems
-        pathComponents.fragment = components.fragment
-        let normalizedPath = pathComponents.string ?? pathValue
-
-        return (baseURL, normalizedPath)
+        (path.path, path.queryItems, path.fragment) = (pathValue, components.queryItems, components.fragment)
+        return (base.string, path.string ?? pathValue)
     }
 }

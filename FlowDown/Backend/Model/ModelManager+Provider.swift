@@ -153,10 +153,10 @@ extension ModelManager {
         let token = provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
         for id in plan.remove {
-            sdb.cloudModelRemove(identifier: id)
+            removeCloudModel(identifier: id)
         }
         for id in plan.update {
-            sdb.cloudModelEdit(identifier: id) { model in
+            editCloudModel(identifier: id, updatesSecrets: true) { model in
                 model.update(\.endpoint, to: endpoint)
                 model.update(\.token, to: token)
                 model.update(\.response_format, to: provider.contract.responseFormat)
@@ -183,7 +183,7 @@ extension ModelManager {
                 headers: provider.headers,
                 response_format: provider.contract.responseFormat,
             )
-            try? sdb.cloudModelPut(model)
+            insertCloudModel(model)
         }
         cloudModels.send(scanCloudModels())
         return plan
@@ -191,7 +191,7 @@ extension ModelManager {
 
     func removeCloudProvider(_ provider: CloudProvider) {
         for id in provider.modelIDs {
-            sdb.cloudModelRemove(identifier: id)
+            removeCloudModel(identifier: id)
         }
         cloudModels.send(scanCloudModels())
     }

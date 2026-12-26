@@ -1,165 +1,82 @@
-//
-//  MTAddReminderTool.swift
-//  FlowDown
-//
-//  Created by XZB-1248 on 5/10/26.
-//
-
 import ChatClientKit
 import ConfigurableKit
 import EventKit
 import Foundation
 
-final class MTAddReminderTool: ConfigurableModelTool, @unchecked Sendable {
-    /// The reminder a call asks for.
-    private struct Request {
+final class MTAddReminderTool: ReminderModelTool, @unchecked Sendable {
+    struct Request: Equatable {
         let title: String
-        let notes: String
+        let notes: String?
         let dueDateComponents: DateComponents?
+        let alertDate: Date?
         let priority: Int
-        let listName: String
+        let listName: String?
 
-        /// The lines that describe the reminder on the approval card.
-        var summaryLines: [String] {
+        func summaryLines(calendar: Calendar = .current, locale: Locale = .current) -> [String] {
             var lines = [String(localized: "Title: \(title)")]
-            if !notes.isEmpty {
-                lines.append(String(localized: "Notes: \(notes)"))
+            if let notes, !notes.isEmpty { lines.append(String(localized: "Notes: \(notes)")) }
+            if let dueDateComponents, let dueDate = calendar.date(from: dueDateComponents) {
+                let formatted = ModelToolDateParser.formatDisplayDate(dueDate, isDateOnly: dueDateComponents.hour == nil, locale: locale, timeZone: calendar.timeZone)
+                lines.append(String(localized: "Due: \(formatted)"))
             }
-            if let dueDateComponents, let dueDate = Calendar.current.date(from: dueDateComponents) {
-                let formatter = DateFormatter()
-                formatter.dateStyle = .medium
-                // A date-only due date is an all-day reminder; showing midnight
-                // would suggest a time the user never gave.
-                formatter.timeStyle = dueDateComponents.hour == nil ? .none : .short
-                lines.append(String(localized: "Due: \(formatter.string(from: dueDate))"))
+            if let alertDate {
+                lines.append(String(localized: "Alert: \(ModelToolDateParser.formatDisplayDate(alertDate, isDateOnly: false, locale: locale, timeZone: calendar.timeZone))"))
             }
-            if priority != 0 {
-                lines.append(String(localized: "Priority: \(ReminderToolsShared.priorityLabel(priority))"))
-            }
-            if !listName.isEmpty {
-                lines.append(String(localized: "List: \(listName)"))
-            }
+            if priority != 0 { lines.append(String(localized: "Priority: \(ReminderToolsShared.priorityLabel(priority))")) }
+            if let listName, !listName.isEmpty { lines.append(String(localized: "List: \(listName)")) }
             return lines
         }
     }
 
-    var interfaceName: String {
-        String(localized: "Add to Reminders")
+    var toolName: String { "add_reminder" }
+    var toolDescription: String {
+        "Create a reminder. Dates accept local YYYY-MM-DD (all-day due date), local YYYY-MM-DD HH:mm, or ISO 8601.\nOmit optional fields you do not need."
     }
-
-    var definition: ChatRequestBody.Tool {
-        .function(
-            name: "add_reminder",
-            description: """
-            Create a reminder. Convert dates to ISO 8601 UTC (yyyy-MM-dd'T'HH:mm:ss'Z') yourself; do not ask the user.
-            Leave optional fields as an empty string, priority as 0.
-            """,
-            parameters: [
-                "type": "object",
-                "properties": [
-                    "title": [
-                        "type": "string",
-                        "description": "Reminder title, non-empty.",
-                    ],
-                    "notes": [
-                        "type": "string",
-                        "description": "Notes. Empty for none.",
-                    ],
-                    "due_date": [
-                        "type": "string",
-                        "description": "Due date, ISO 8601 UTC. Empty for none.",
-                    ],
-                    "priority": [
-                        "type": "integer",
-                        "description": "0 none, 1 high, 5 medium, 9 low.",
-                    ],
-                    "list_name": [
-                        "type": "string",
-                        "description": "Reminders list to add to. Empty for the default list.",
-                    ],
-                ],
-                "required": ["title", "notes", "due_date", "priority", "list_name"],
-                "additionalProperties": false,
-            ],
-            strict: true,
-        )
+    var parameters: [ModelToolParameter] {
+        [
+            .str("title", "Reminder title, non-empty.", required: true),
+            .str("notes", "Optional notes."),
+            .str("due_date", "Due date or time. Accepts YYYY-MM-DD, YYYY-MM-DD HH:mm (local time), or ISO 8601."),
+            .str("alert_date", "Alarm date and time. Accepts YYYY-MM-DD HH:mm (local time), YYYY-MM-DD, or ISO 8601."),
+            .choices("priority", ["none", "low", "medium", "high"], "Priority level: \"none\", \"low\", \"medium\", or \"high\"."),
+            .str("list_name", "Reminders list to add to (case-insensitive). Defaults to the user's default list."),
+        ]
     }
-
     static var controlObject: ConfigurableObject {
-        .init(
-            icon: "checklist",
-            title: "Add to Reminders",
-            explain: "Allows LLM to create reminders in your system Reminders.",
-            key: "wiki.qaq.ModelTools.AddReminderTool.enabled",
-            defaultValue: true,
-            annotation: .toggle,
-        )
-    }
-
-    var access: ModelToolAccess {
-        .privateData
-    }
-
-    var group: ModelToolGroup? {
-        .reminders
+        toggleObject("checklist", "Add to Reminders", "Allows LLM to create reminders in your system Reminders.", "wiki.qaq.ModelTools.AddReminderTool.enabled")
     }
 
     func approvalSummary(for arguments: ModelToolArguments) async -> String? {
-        guard let request = try? parse(arguments) else { return nil }
-        return request.summaryLines.joined(separator: "\n")
+        (try? Self.parse(arguments))?.summaryLines().joined(separator: "\n")
     }
 
     func execute(_ arguments: ModelToolArguments, context _: ModelToolContext) async throws -> ModelToolOutput {
-        let request = try parse(arguments)
+        let request = try Self.parse(arguments)
         try await ReminderToolsShared.requireAccess()
-
         let eventStore = EKEventStore()
         let reminder = EKReminder(eventStore: eventStore)
         reminder.title = request.title
-        if !request.notes.isEmpty { reminder.notes = request.notes }
-        if let dueDateComponents = request.dueDateComponents {
-            reminder.dueDateComponents = dueDateComponents
-        }
+        if let notes = request.notes, !notes.isEmpty { reminder.notes = notes }
+        if let due = request.dueDateComponents { reminder.dueDateComponents = due }
+        if let alertDate = request.alertDate { reminder.addAlarm(EKAlarm(absoluteDate: alertDate)) }
         if request.priority != 0 { reminder.priority = request.priority }
-        reminder.calendar = try ReminderToolsShared.resolveCalendarRequiringName(
-            named: request.listName,
-            eventStore: eventStore,
-        )
-        do {
-            try eventStore.save(reminder, commit: true)
-        } catch {
-            throw ModelToolError.failure(
-                String(localized: "Failed to add reminder: \(error.localizedDescription)"),
-            )
+        reminder.calendar = try ReminderToolsShared.resolveCalendarRequiringName(named: request.listName ?? "", eventStore: eventStore)
+        try EventKitToolsShared.perform({ try eventStore.save(reminder, commit: true) }) {
+            String(localized: "Failed to add reminder: \($0.localizedDescription)")
         }
-
-        let id = reminder.calendarItemIdentifier
-        return ModelToolOutput(text: String(localized: "Reminder added: \(request.title) [id: \(id)]"))
+        return ModelToolOutput(text: String(localized: "Reminder added: \(request.title) [id: \(reminder.calendarItemIdentifier)]"))
     }
 
-    private func parse(_ arguments: ModelToolArguments) throws -> Request {
-        guard let title = arguments.string("title"), !title.isEmpty else {
-            throw ModelToolError.invalidArguments(String(localized: "A non-empty title is required."))
+    static func parse(_ arguments: ModelToolArguments, calendar: Calendar = .current) throws -> Request {
+        let title = try arguments.requireNonEmpty("title", error: String(localized: "A non-empty title is required."))
+        let due = try arguments.nonEmptyString("due_date").map {
+            try ModelToolDateParser.dueDateComponents(from: ModelToolDateParser.require($0, field: "due_date", calendar: calendar), calendar: calendar)
         }
-
-        let notes = arguments.string("notes") ?? ""
-        let dueDateString = arguments.string("due_date") ?? ""
-        let priority = arguments["priority"] as? Int ?? 0
-        let listName = arguments.string("list_name") ?? ""
-
-        let dueDateComponents: DateComponents? = dueDateString.isEmpty
-            ? nil
-            : ReminderToolsShared.dueDateComponents(from: dueDateString)
-        if !dueDateString.isEmpty, dueDateComponents == nil {
-            throw ModelToolError.invalidArguments(String(localized: "Invalid due_date format. Use ISO 8601 UTC."))
-        }
-
+        let alert = try arguments.nonEmptyString("alert_date").map { try ModelToolDateParser.require($0, field: "alert_date", calendar: calendar).date }
+        let priority = try (arguments.hasKey("priority") ? arguments["priority"].map(ReminderToolsShared.parsePriority) : nil) ?? 0
         return Request(
-            title: title,
-            notes: notes,
-            dueDateComponents: dueDateComponents,
-            priority: priority,
-            listName: listName,
+            title: title, notes: arguments.nonEmptyString("notes"), dueDateComponents: due,
+            alertDate: alert, priority: priority, listName: arguments.nonEmptyString("list_name"),
         )
     }
 }

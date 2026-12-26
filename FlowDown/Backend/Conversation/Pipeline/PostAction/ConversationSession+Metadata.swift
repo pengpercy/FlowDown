@@ -1,21 +1,52 @@
-//
-//  ConversationSession+Metadata.swift
-//  FlowDown
-//
-//  Created by Codex on 4/12/26.
-//
-
 import ChatClientKit
 import Foundation
 import Storage
 
+extension String {
+    var collapsedWhitespace: String { split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+}
+
+enum ConversationFallbackTitle {
+    static let lengthLimit = 50
+
+    static func make(from text: String) -> String? {
+        let collapsed = text.collapsedWhitespace
+        guard !collapsed.isEmpty else { return nil }
+        return collapsed.count <= lengthLimit ? collapsed : collapsed.prefix(lengthLimit).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    static func isDefault(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == String(localized: "Conversation") || defaultTitles.contains(trimmed)
+    }
+
+    static func isAttachmentCaption(_ text: String) -> Bool {
+        attachmentCaptionFormats.contains { prefix, suffix in
+            text.count > prefix.count + suffix.count && text.hasPrefix(prefix) && text.hasSuffix(suffix)
+                && text.dropFirst(prefix.count).dropLast(suffix.count).allSatisfy { $0.isASCII && $0.isNumber }
+        }
+    }
+
+    private static let defaultTitles = Set(localizedValues(forKey: "Conversation").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+    private static let attachmentCaptionFormats: [(prefix: String, suffix: String)] = localizedValues(forKey: "Attached %lld Documents").compactMap { format in
+        format.range(of: "%lld").map { (String(format[..<$0.lowerBound]), String(format[$0.upperBound...])) }
+    }
+
+    private static func localizedValues(forKey key: String) -> Set<String> {
+        var values: Set<String> = [key]
+        for localization in Bundle.main.localizations {
+            if let path = Bundle.main.path(forResource: localization, ofType: "lproj"), let bundle = Bundle(path: path) {
+                values.insert(bundle.localizedString(forKey: key, value: nil, table: nil))
+            }
+        }
+        return values
+    }
+}
+
 struct ConversationMetadata: Equatable {
     let title: String?
     let icon: String?
-
-    var hasGeneratedContent: Bool {
-        title != nil || icon != nil
-    }
+    var hasGeneratedContent: Bool { title != nil || icon != nil }
 }
 
 enum ConversationMetadataToolCall {
@@ -29,14 +60,8 @@ enum ConversationMetadataToolCall {
             parameters: [
                 "type": "object",
                 "properties": [
-                    "title": [
-                        "type": "string",
-                        "description": "A concise 3-5 word title summarizing the conversation, in the user's primary language, without any prefix, label, or markdown.",
-                    ],
-                    "icon": [
-                        "type": "string",
-                        "description": "A single emoji character that best represents the conversation.",
-                    ],
+                    "title": ["type": "string", "description": "A concise 3-5 word title summarizing the conversation, in the user's primary language, without any prefix, label, or markdown."],
+                    "icon": ["type": "string", "description": "A single emoji character that best represents the conversation."],
                 ],
                 "required": ["title", "icon"],
                 "additionalProperties": false,
@@ -51,274 +76,114 @@ enum ConversationMetadataToolCall {
     }
 
     static func parse(arguments: String) -> ConversationMetadata? {
-        guard let data = arguments.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(Arguments.self, from: data)
-        else {
-            return nil
-        }
-
-        let metadata = ConversationMetadata(
-            title: normalizedTitle(decoded.title),
-            icon: normalizedIcon(decoded.icon),
-        )
-
+        guard let data = arguments.data(using: .utf8), let decoded = try? JSONDecoder().decode(Arguments.self, from: data) else { return nil }
+        let metadata = ConversationMetadata(title: normalizedTitle(decoded.title), icon: normalizedIcon(decoded.icon))
         return metadata.hasGeneratedContent ? metadata : nil
     }
 
     static func normalizedTitle(_ title: String?) -> String? {
-        guard let title else { return nil }
-
-        var normalized = title
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingMarkdownBold()
-
+        guard var normalized = title?.nilIfEmpty else { return nil }
+        if normalized.hasPrefix("**"), normalized.hasSuffix("**"), normalized.count > 4 { normalized = String(normalized.dropFirst(2).dropLast(2)) }
         guard !normalized.isEmpty else { return nil }
-        if normalized.count > titleLengthLimit {
-            normalized = String(normalized.prefix(titleLengthLimit))
-        }
-        return normalized
+        return normalized.count > titleLengthLimit ? String(normalized.prefix(titleLengthLimit)) : normalized
     }
 
     static func normalizedIcon(_ icon: String?) -> String? {
-        guard let icon else { return nil }
-
-        let normalized = icon.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-
+        guard let normalized = icon?.nilIfEmpty else { return nil }
         guard normalized.count == 1 else {
-            let firstEmoji = normalized.first { $0.isEmoji }
-            return firstEmoji.map(String.init)
+            return normalized.first { ch in
+                guard let scalar = ch.unicodeScalars.first else { return false }
+                return scalar.properties.isEmoji && (scalar.value > 0x238C || ch.unicodeScalars.count > 1)
+            }.map(String.init)
         }
-
         return normalized
     }
 }
 
 extension ConversationManager {
-    /// Writes generated metadata onto the stored conversation and clears
-    /// `shouldAutoRename`: the conversation now has a title of its own, which
-    /// later turns and the first-message fallback leave alone. Automatic runs
-    /// are dropped when auto-rename was turned off while they ran (the user
-    /// renamed the conversation); Generate New Title is the user's own request
-    /// and always applies.
-    func applyMetadata(
-        _ metadata: ConversationMetadata,
-        to identifier: Conversation.ID,
-        isAutomatic: Bool,
-    ) {
-        if isAutomatic, conversation(identifier: identifier)?.shouldAutoRename == false {
-            return
+    func hasPlaceholderTitle(_ conversation: Conversation) -> Bool {
+        conversation.shouldAutoRename || ConversationFallbackTitle.isDefault(conversation.title)
+    }
+
+    func applyFallbackTitle(_ title: String, to identifier: Conversation.ID) {
+        guard let conversation = conversation(identifier: identifier), conversation.title != title, hasPlaceholderTitle(conversation) else { return }
+        editConversation(identifier: identifier, isAutomatic: true) { [self] in
+            // Asked again: this may have waited for a switch of data areas, behind the title the person gave. Of a
+            // conversation that is not in the list now, that title is not known.
+            if hasPlaceholderTitle($0), self.conversation(identifier: identifier) != nil { $0.update(\.title, to: title) }
         }
-        editConversation(identifier: identifier) {
-            if let title = metadata.title {
-                $0.update(\.title, to: title)
-            }
-            if let icon = metadata.icon {
-                let iconData = icon.textToImage(size: 128)?.pngData() ?? .init()
-                $0.update(\.icon, to: iconData)
-            }
+    }
+
+    func applyMetadata(_ metadata: ConversationMetadata, to identifier: Conversation.ID, isAutomatic: Bool) {
+        if isAutomatic, conversation(identifier: identifier)?.shouldAutoRename == false { return }
+        editConversation(identifier: identifier, isAutomatic: isAutomatic) { [self] in
+            // As in `applyFallbackTitle`.
+            if isAutomatic, !$0.shouldAutoRename || conversation(identifier: identifier) == nil { return }
+            if let title = metadata.title { $0.update(\.title, to: title) }
+            if let icon = metadata.icon { $0.update(\.icon, to: ConversationIcon.data(emoji: icon)) }
             $0.update(\.shouldAutoRename, to: false)
         }
     }
 }
 
-extension ConversationSessionManager.Session {
-    func generateConversationMetadata() async -> ConversationMetadata? {
-        guard let userMessage = messages.last(where: { $0.role == .user })?.document else {
-            return nil
-        }
-        guard let assistantMessage = messages.last(where: { $0.role == .assistant })?.document else {
-            return nil
-        }
-
-        guard let model = models.auxiliary else { return nil }
-
-        if ModelManager.shared.modelCapabilities(identifier: model).contains(.tool),
-           let metadata = await generateMetadataWithToolCall(
-               model: model,
-               userMessage: userMessage,
-               assistantMessage: assistantMessage,
-           ) {
-            return metadata
-        }
-
-        // Not every auxiliary endpoint answers a forced tool call — plain chat
-        // models and proxy endpoints without tool support among them. A plain
-        // completion still produces a title, so fall back instead of skipping.
-        Logger.model.infoFile("conversation metadata generation: using plain-text fallback")
-        return await generateMetadataWithPlainText(
-            model: model,
-            userMessage: userMessage,
-            assistantMessage: assistantMessage,
-        )
+extension ConversationSession {
+    func firstMessageTitle() -> String? {
+        messages.lazy
+            .filter { $0.role == .user && !self.isAttachmentHolder($0) }
+            .filter { self.attachments(for: $0.objectId).isEmpty || !ConversationFallbackTitle.isAttachmentCaption($0.document) }
+            .compactMap { ConversationFallbackTitle.make(from: $0.document) }
+            .first
     }
 
-    private func generateMetadataWithToolCall(
-        model: ModelManager.ModelIdentifier,
-        userMessage: String,
-        assistantMessage: String,
-    ) async -> ConversationMetadata? {
+    func applyFallbackTitleIfNeeded() {
+        if let title = firstMessageTitle() { ConversationManager.shared.applyFallbackTitle(title, to: id) }
+    }
+
+    func generateConversationMetadata() async -> ConversationMetadata? {
+        let context: (userMessage: String, assistantMessage: String, model: ModelManager.ModelIdentifier)? = await MainActor.run {
+            guard let userMessage = messages.last(where: { $0.role == .user })?.document,
+                  let assistantMessage = conversationMessages.last(where: { $0.role == .assistant })?.document,
+                  let model = models.auxiliary
+            else { return nil }
+            return (userMessage, assistantMessage, model)
+        }
+        guard let context else { return nil }
+        guard ModelManager.shared.modelCapabilities(identifier: context.model).contains(.tool) else {
+            Logger.model.infoFile("skipping conversation metadata generation: model has no tool call capability")
+            return nil
+        }
+
         let input: [ChatRequestBody.Message] = [
-            .system(content: .text(
-                "Generate metadata for the conversation. You must call \(ConversationMetadataToolCall.name) exactly once with a title and an icon. Do not respond with plain text.",
-            )),
-            .user(content: .text(
-                """
-                [last user message]
-                \(userMessage)
-
-                [last assistant message]
-                \(assistantMessage)
-                """,
-            )),
+            .system(content: .text("Generate metadata for the conversation. You must call \(ConversationMetadataToolCall.name) exactly once with a title and an icon. Do not respond with plain text.")),
+            .user(content: .text("[last user message]\n\(context.userMessage)\n\n[last assistant message]\n\(context.assistantMessage)")),
         ]
-
         do {
-            let response = try await ModelManager.shared.infer(
-                with: model,
-                input: input,
-                tools: [ConversationMetadataToolCall.definition],
-                toolChoice: .function(name: ConversationMetadataToolCall.name),
-            )
-
+            // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
+            let response = try await ModelManager.shared.infer(with: context.model, input: input, tools: [ConversationMetadataToolCall.definition])
             guard let call = response.tools.first(where: { $0.name == ConversationMetadataToolCall.name }) else {
                 Logger.model.errorFile("conversation metadata generation returned no tool call")
                 return nil
             }
-
             guard let metadata = ConversationMetadataToolCall.parse(arguments: call.args) else {
                 Logger.model.errorFile("conversation metadata generation returned unparsable arguments")
                 return nil
             }
             return metadata
         } catch {
-            Logger.model.errorFile("failed to generate conversation metadata: \(error)")
+            Logger.model.errorFile("failed to generate conversation metadata: \(error.logCode)")
             return nil
         }
     }
 
-    private func generateMetadataWithPlainText(
-        model: ModelManager.ModelIdentifier,
-        userMessage: String,
-        assistantMessage: String,
-    ) async -> ConversationMetadata? {
-        let input: [ChatRequestBody.Message] = [
-            .system(content: .text(
-                """
-                Generate metadata for the conversation. Respond with ONLY one JSON object in this exact shape, with no markdown, code fence, or commentary:
-                {"title": "3-5 word title in the user's primary language, no prefix, label, or markdown", "icon": "a single emoji"}
-                """,
-            )),
-            .user(content: .text(
-                """
-                [last user message]
-                \(userMessage)
-
-                [last assistant message]
-                \(assistantMessage)
-                """,
-            )),
-        ]
-
-        do {
-            let response = try await ModelManager.shared.infer(with: model, input: input)
-            return ConversationMetadataPlainTextParser.parse(response.text)
-        } catch {
-            Logger.model.errorFile("failed to generate conversation metadata (plain text): \(error)")
-            return nil
+    func updateTitleAndIcon() async {
+        if let metadata = await generateConversationMetadata() {
+            if metadata.title == nil { applyFallbackTitleIfNeeded() }
+            ConversationManager.shared.applyMetadata(metadata, to: id, isAutomatic: true)
+            return
         }
-    }
-}
-
-/// Reads a title and an icon out of a plain completion. Models without tool
-/// support format their answer however they please, so this tries a JSON
-/// object first, then `title:` / `icon:` lines, and finally takes the first
-/// line as the title.
-enum ConversationMetadataPlainTextParser {
-    private struct PlainArguments: Decodable {
-        let title: String?
-        let icon: String?
-    }
-
-    static func parse(_ response: String) -> ConversationMetadata? {
-        if let metadata = parseJSONObject(in: response) { return metadata }
-        if let metadata = parseLabeledLines(in: response) { return metadata }
-        return parseFirstLine(in: response)
-    }
-
-    private static func parseJSONObject(in response: String) -> ConversationMetadata? {
-        guard let start = response.firstIndex(of: "{"),
-              let end = response.lastIndex(of: "}"),
-              start < end,
-              let data = response[start ... end].data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(PlainArguments.self, from: data)
-        else {
-            return nil
-        }
-
-        let metadata = ConversationMetadata(
-            title: ConversationMetadataToolCall.normalizedTitle(decoded.title),
-            icon: ConversationMetadataToolCall.normalizedIcon(decoded.icon),
-        )
-        return metadata.hasGeneratedContent ? metadata : nil
-    }
-
-    private static func parseLabeledLines(in response: String) -> ConversationMetadata? {
-        var title: String?
-        var icon: String?
-
-        for rawLine in response.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { continue }
-
-            let quoteAndSpace = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: "\"'`"))
-            let key = line[..<colon].trimmingCharacters(in: quoteAndSpace)
-            let value = line[line.index(after: colon)...].trimmingCharacters(in: quoteAndSpace)
-
-            switch key.lowercased() {
-            case "title", "标题": title = value
-            case "icon", "emoji", "图标": icon = value
-            default: break
-            }
-        }
-
-        guard title != nil || icon != nil else { return nil }
-
-        let metadata = ConversationMetadata(
-            title: ConversationMetadataToolCall.normalizedTitle(title),
-            icon: ConversationMetadataToolCall.normalizedIcon(icon),
-        )
-        return metadata.hasGeneratedContent ? metadata : nil
-    }
-
-    private static func parseFirstLine(in response: String) -> ConversationMetadata? {
-        let line = response.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        guard let line else { return nil }
-
-        let metadata = ConversationMetadata(
-            title: ConversationMetadataToolCall.normalizedTitle(line),
-            icon: nil,
-        )
-        return metadata.hasGeneratedContent ? metadata : nil
-    }
-}
-
-private extension String {
-    func trimmingMarkdownBold() -> String {
-        var result = self
-        if result.hasPrefix("**"), result.hasSuffix("**"), result.count > 4 {
-            result = String(result.dropFirst(2).dropLast(2))
-        }
-        return result
-    }
-}
-
-private extension Character {
-    var isEmoji: Bool {
-        guard let scalar = unicodeScalars.first else { return false }
-        return scalar.properties.isEmoji &&
-            (scalar.value > 0x238C || unicodeScalars.count > 1)
+        guard let title = firstMessageTitle() else { return }
+        Logger.model.infoFile("conversation title not generated; keeping the first user message")
+        ConversationManager.shared.applyFallbackTitle(title, to: id)
+        if shouldAutoRename { shouldAutoRename = false }
     }
 }

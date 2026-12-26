@@ -1,8 +1,3 @@
-//
-//  Created by ktiays on 2025/1/29.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
 import AlertController
 import ListViewKit
 import Litext
@@ -11,479 +6,383 @@ import Storage
 import UIKit
 
 extension MessageListView {
-    /// Declares the row types the list can display. Registrations are matched
-    /// in declaration order, so each one narrows itself to a single entry case.
+    private func makeRow<Row: MessageListRowView, Payload>(
+        _ type: Row.Type,
+        match: @escaping @MainActor (Entry) -> Payload?,
+        height: @escaping @MainActor (MessageListView, Payload, CGFloat) -> CGFloat,
+        configure: @escaping @MainActor (MessageListView, Row, Payload) -> Void,
+    ) -> ListRow<Entry, Row> {
+        ListRow(type)
+            .when { match($0) != nil }
+            .height { [weak self] entry, context in
+                guard let self, let payload = match(entry) else { return 0 }
+                return rowHeight(inListWidth: context.width) { height(self, payload, $0) }
+            }
+            .configure { [weak self] row, entry, _ in
+                guard let self, let payload = match(entry) else { return }
+                prepare(row, for: entry)
+                configure(self, row, payload)
+            }
+    }
+
     func registerRows() {
         listView.rows {
-            ListRow(UserMessageView.self)
-                .when { if case .userContent = $0 { true } else { false } }
-                .height { [weak self] entry, context in
-                    guard let self, case let .userContent(_, message, attachments) = entry else { return 0 }
-                    return rowHeight(inListWidth: context.width) { containerWidth in
-                        UserMessageView.height(
-                            for: message,
-                            attachments: attachments,
-                            containerWidth: containerWidth,
-                            theme: self.theme,
-                            attachmentHeightLimit: self.attachmentPreviewHeightLimit,
-                            displayScale: self.attachmentDisplayScale,
-                        )
-                    }
-                }
-                .configure { [weak self] row, entry, _ in
-                    guard let self, case let .userContent(_, message, attachments) = entry else { return }
-                    prepare(row, for: entry)
-                    row.attachmentHeightLimit = attachmentPreviewHeightLimit
-                    row.displayScale = attachmentDisplayScale
-                    row.show(message, attachments: attachments)
-                }
-
-            ListRow(ActivitySummaryView.self)
-                .when { if case .activity = $0 { true } else { false } }
-                .height { [weak self] entry, context in
-                    guard let self, case let .activity(summary) = entry else { return 0 }
-                    return rowHeight(inListWidth: context.width) { containerWidth in
-                        ActivitySummaryView.height(
-                            for: summary,
-                            font: self.theme.fonts.body,
-                            stepFont: self.theme.fonts.footnote,
-                            width: containerWidth,
-                        )
-                    }
-                }
-                .configure { [weak self] row, entry, _ in
-                    guard let self, case let .activity(summary) = entry else { return }
-                    prepare(row, for: entry)
-                    row.show(summary)
-                    row.onOpenTrace = { [weak self] in
-                        self?.presentTrace(for: summary.id)
-                    }
-                }
-
+            makeRow(
+                UserMessageView.self,
+                match: { if case let .userContent(_, message, attachments) = $0 { (message, attachments) } else { nil } },
+                height: { list, p, w in
+                    UserMessageView.height(for: p.0, attachments: p.1, containerWidth: w, theme: list.theme, attachmentHeightLimit: list.attachmentPreviewHeightLimit, displayScale: list.attachmentDisplayScale)
+                },
+                configure: { list, row, p in
+                    list.applyAttachmentLimits(to: row)
+                    row.attachmentMenuContext = list.attachmentMenuContext(for: p.0.id)
+                    row.show(p.0, attachments: p.1)
+                },
+            )
+            makeRow(
+                ActivitySummaryView.self,
+                match: { if case let .activity(summary) = $0 { summary } else { nil } },
+                height: { list, s, w in ActivitySummaryView.height(for: s, font: list.theme.fonts.body, stepFont: list.theme.fonts.footnote, width: w) },
+                configure: { list, row, s in
+                    row.show(s)
+                    row.onOpenTrace = { [weak list] in list?.presentTrace(for: s.id) }
+                },
+            )
+            makeRow(
+                ToolAttachmentsView.self,
+                match: { if case let .toolAttachments(id, attachments) = $0 { (id, attachments) } else { nil } },
+                height: { list, p, w in
+                    ToolAttachmentsView.height(for: p.1, containerWidth: w, attachmentHeightLimit: list.attachmentPreviewHeightLimit, displayScale: list.attachmentDisplayScale)
+                },
+                configure: { list, row, p in
+                    list.applyAttachmentLimits(to: row)
+                    row.attachmentMenuContext = list.attachmentMenuContext(for: p.0)
+                    row.show(p.1, for: p.0)
+                },
+            )
+            makeRow(
+                ErrorMessageView.self,
+                match: { if case let .error(_, _, description) = $0 { description } else { nil } },
+                height: { list, _, _ in ErrorMessageView.height(font: list.theme.fonts.body) },
+                configure: { list, row, description in
+                    row.show(description)
+                    row.onOpenDetails = { [weak list] view, rect in list?.presentErrorDetails(description, from: view, at: rect) }
+                },
+            )
             ListRow(AiMessageView.self)
                 .when { if case .aiContent = $0 { true } else { false } }
                 .height { [weak self] entry, context in
-                    guard let self, case let .aiContent(_, message) = entry else { return 0 }
-                    return aiRowHeight(for: message, inListWidth: context.width)
+                    guard let self, case let .aiContent(_, message, attachments) = entry else { return 0 }
+                    return aiRowHeight(for: message, attachments: attachments, of: entry, inListWidth: context.width, buildsRow: context.willMount)
+                }
+                .prepare { [weak self] entry, context in
+                    guard let self, case let .aiContent(_, message, attachments) = entry else { return false }
+                    return prepareAiRow(for: message, attachments: attachments, of: entry, inListWidth: context.width)
                 }
                 .configure { [weak self] row, entry, _ in
-                    guard let self, case let .aiContent(messageID, message) = entry else { return }
+                    guard let self, case let .aiContent(messageID, message, attachments) = entry else { return }
                     prepare(row, for: entry)
-                    let package = markdownPackageCache.package(for: message, theme: theme)
-                    row.codeExpandedBlocks = expandedCodeBlocks[messageID] ?? []
-                    row.codeBlockExpansionHandler = { [weak self] blockIndex, isExpanded in
-                        self?.codeBlockExpansionDidChange(
-                            for: messageID,
-                            entryID: entry.id,
-                            blockIndex: blockIndex,
-                            isExpanded: isExpanded,
-                        )
-                    }
+                    applyAttachmentLimits(to: row)
+                    row.attachmentMenuContext = attachmentMenuContext(for: messageID)
+                    let package = message.content.isEmpty ? nil : markdownPackageCache.package(for: message, theme: theme)
                     row.setMarkdownPackage(package, for: messageID, isStreaming: message.isStreaming)
-                    row.linkTapHandler = { [weak self, weak row] link, range, touchLocation in
-                        guard let self, let row else { return }
-                        handleLinkTapped(link, in: range, at: row.convert(touchLocation, to: self))
+                    row.setAttachments(attachments.items, for: messageID)
+                    row.setPreviousVersionCount(message.previousVersionCount, isStreaming: message.isStreaming)
+                    row.onOpenPreviousVersions = { [weak self] in self?.presentPreviousVersions(for: messageID) }
+                    row.markdownView.linkHandler = { [weak self, weak row] link, range, location in
+                        if let self, let row { handleLinkTapped(link, in: range, at: row.convert(location, to: self)) }
                     }
-                    row.codePreviewHandler = { [weak self] lang, code in
-                        self?.presentAndReturnDetailCodeController(
-                            code: code,
-                            language: lang,
-                            title: String(localized: "Code Viewer"),
-                        )
+                    row.markdownView.codePreviewHandler = { [weak self] lang, code in
+                        self?.presentAndReturnDetailCodeController(code: code, language: lang, title: String(localized: "Code Viewer"))
                     }
                 }
-
-            ListRow(HintMessageView.self)
-                .when { if case .hint = $0 { true } else { false } }
-                .height { [weak self] _, context in
-                    guard let self else { return 0 }
-                    return rowHeight(inListWidth: context.width) { _ in
-                        ceil(self.theme.fonts.footnote.lineHeight + 16)
-                    }
-                }
-                .configure { [weak self] row, entry, _ in
-                    guard let self, case let .hint(_, content) = entry else { return }
-                    prepare(row, for: entry)
-                    row.text = content
-                }
-
-            ListRow(ActivityReportingView.self)
-                .when { if case .activityReporting = $0 { true } else { false } }
-                .height { [weak self] _, context in
-                    guard let self else { return 0 }
-                    return rowHeight(inListWidth: context.width) { _ in
-                        ActivityReportingView.height(font: self.theme.fonts.body)
-                    }
-                }
-                .configure { [weak self] row, entry, _ in
-                    guard let self, case let .activityReporting(content) = entry else { return }
-                    prepare(row, for: entry)
-                    row.text = content
-                }
+            makeRow(
+                AiMessageView.self,
+                match: { if case let .previousVersions(id, count) = $0 { (id, count) } else { nil } },
+                height: { list, p, _ in AiMessageView.previousVersionsFooterHeight(count: p.1, isStreaming: false, font: list.theme.fonts.body) },
+                configure: { list, row, p in
+                    row.setMarkdownPackage(nil, for: p.0, isStreaming: false)
+                    row.setPreviousVersionCount(p.1, isStreaming: false)
+                    row.onOpenPreviousVersions = { [weak list] in list?.presentPreviousVersions(for: p.0) }
+                },
+            )
+            makeRow(
+                HintMessageView.self,
+                match: { if case let .hint(_, content) = $0 { content } else { nil } },
+                height: { list, content, width in HintMessageView.height(for: content, font: list.theme.fonts.footnote, width: width) },
+                configure: { _, row, content in row.text = content },
+            )
+            makeRow(
+                ActivityReportingView.self,
+                match: { if case let .activityReporting(content) = $0 { content } else { nil } },
+                height: { list, _, _ in ActivityReportingView.height(font: list.theme.fonts.body) },
+                configure: { _, row, content in row.text = content },
+            )
         }
     }
 
-    /// The height of an AI message row, measured on a pooled sizing view. The
-    /// row registration and the off-screen preparation both read it, so a row
-    /// prepared ahead of time is mounted at exactly the height it was laid out at.
-    /// Records a fold the reader toggled and re-measures the row, keeping the
-    /// reader's place when the block grows under them.
-    private func codeBlockExpansionDidChange(
-        for messageID: Message.ID,
-        entryID: Entry.ID,
-        blockIndex: Int,
-        isExpanded: Bool,
-    ) {
-        let offsetBeforeToggle = listView.contentOffset.y
-        if isExpanded {
-            expandedCodeBlocks[messageID, default: []].insert(blockIndex)
-        } else {
-            expandedCodeBlocks[messageID]?.remove(blockIndex)
-            if expandedCodeBlocks[messageID]?.isEmpty == true {
-                expandedCodeBlocks[messageID] = nil
+    func aiRowHeight(
+        for message: MessageRepresentation, attachments: Attachments = .init(items: []),
+        of entry: Entry, inListWidth listWidth: CGFloat, buildsRow: Bool,
+    ) -> CGFloat {
+        let footer = AiMessageView.previousVersionsFooterHeight(count: message.previousVersionCount, isStreaming: message.isStreaming, font: theme.fonts.body)
+        let hasText = !message.content.isEmpty
+        return rowHeight(inListWidth: listWidth) { width in
+            let textHeight: CGFloat
+            if hasText {
+                let height = heightOnOwnRow(of: message, attachments: attachments, entry: entry, width: width, buildsRow: buildsRow)
+                    ?? markdownSizingViewPool.view(for: message, theme: theme) { markdownPackageCache.package(for: message, theme: theme) }.boundingSize(for: width).height
+                textHeight = ceil(height)
+            } else {
+                textHeight = 0
             }
-        }
-        listView.invalidateLayout(forRowWith: entryID)
-        listView.layoutIfNeeded()
-        guard isExpanded else { return }
-        // The reader tapped a block they are looking at: it grows downward.
-        // Undo the list's anchor compensation so their place stays put
-        // instead of the block sliding up out from under them.
-        let rowFrame = listView.rectForRow(with: entryID)
-        let viewport = CGRect(origin: listView.contentOffset, size: listView.bounds.size)
-        if rowFrame.intersects(viewport) {
-            listView.setContentOffset(CGPoint(x: 0, y: offsetBeforeToggle), animated: false)
+            let att = AiMessageView.attachmentSectionHeight(
+                for: attachments.items, hasText: hasText, width: width,
+                attachmentHeightLimit: attachmentPreviewHeightLimit, displayScale: attachmentDisplayScale,
+            )
+            return textHeight + att.gap + ceil(att.height) + footer
         }
     }
 
-    func aiRowHeight(for message: MessageRepresentation, inListWidth listWidth: CGFloat) -> CGFloat {
-        rowHeight(inListWidth: listWidth) { containerWidth in
-            let sizingView = markdownSizingViewPool.view(
-                for: message,
-                theme: theme,
-                expandedCodeBlocks: expandedCodeBlocks[message.id] ?? [],
-            ) {
-                markdownPackageCache.package(for: message, theme: theme)
-            }
-            return ceil(sizingView.boundingSize(for: containerWidth).height)
-        }
+    private func heightOnOwnRow(of message: MessageRepresentation, attachments: Attachments, entry: Entry, width: CGFloat, buildsRow: Bool) -> CGFloat? {
+        guard !message.isStreaming, !message.content.isEmpty else { return nil }
+        let package = markdownPackageCache.package(for: message, theme: theme)
+        if let row = listView.row(for: entry.id) { return (row as? AiMessageView)?.contentHeight(showing: package, width: width) }
+        guard buildsRow, let registration = listView.registrationIndex(for: entry) else { return nil }
+        let row = makeAiRow(showing: package, attachments: attachments, for: message)
+        listView.keep(row, for: entry.id, registration: registration)
+        return row.contentHeight(showing: package, width: width)
     }
 
-    /// Wraps a content height in the shared row insets, mirroring the layout
-    /// `MessageListRowView` performs. Returns zero while the list has no width
-    /// to lay out in.
+    private func makeAiRow(showing package: MarkdownContent, attachments: Attachments, for message: MessageRepresentation) -> AiMessageView {
+        let row = AiMessageView()
+        row.theme = theme
+        applyAttachmentLimits(to: row)
+        row.setMarkdownPackage(package, for: message.id, isStreaming: false)
+        row.setAttachments(attachments.items, for: message.id)
+        row.setPreviousVersionCount(message.previousVersionCount, isStreaming: false)
+        return row
+    }
+
+    func prepareAiRow(
+        for message: MessageRepresentation, attachments: Attachments = .init(items: []),
+        of entry: Entry, inListWidth listWidth: CGFloat,
+    ) -> Bool {
+        guard !message.isStreaming, !message.content.isEmpty else { return false }
+        let width = max(0, listWidth - MessageListView.listRowInsets(for: listWidth).horizontal)
+        guard width > 0 else { return false }
+        let package = markdownPackageCache.package(for: message, theme: theme)
+        guard let row = listView.row(for: entry.id) else {
+            guard let registration = listView.registrationIndex(for: entry) else { return false }
+            listView.keep(makeAiRow(showing: package, attachments: attachments, for: message), for: entry.id, registration: registration)
+            return true
+        }
+        guard let row = row as? AiMessageView, row.typesetWidth != width else { return false }
+        _ = row.contentHeight(showing: package, width: width)
+        return false
+    }
+
     private func rowHeight(inListWidth listWidth: CGFloat, content: (CGFloat) -> CGFloat) -> CGFloat {
-        let listRowInsets = MessageListView.listRowInsets(for: listWidth)
-        let containerWidth = max(0, listWidth - listRowInsets.horizontal)
-        guard containerWidth > 0 else { return 0 }
-        return content(containerWidth) + listRowInsets.bottom
+        let insets = MessageListView.listRowInsets(for: listWidth)
+        let width = max(0, listWidth - insets.horizontal)
+        return width > 0 ? content(width) + insets.bottom : 0
     }
 
-    /// The tallest an attachment album or card is drawn: 30% of the screen,
-    /// which holds still while the window resizes, so a row is always laid
-    /// out at the height it was measured at.
-    private var attachmentPreviewHeightLimit: CGFloat {
-        let screenHeight = window?.windowScene?.screen.bounds.height ?? 800
-        return max(120, (screenHeight * 0.3).rounded())
+    // Render from the layer tree so tiled replies (>4096pt) include all text.
+    static func image(ofRow rowView: UIView) -> UIImage {
+        UIGraphicsImageRenderer(bounds: rowView.bounds).image { rowView.layer.render(in: $0.cgContext) }
     }
 
-    /// The screen's scale, which makes an image's pixels its own size in points.
-    private var attachmentDisplayScale: CGFloat {
-        window?.windowScene?.screen.scale ?? traitCollection.displayScale
-    }
-
-    /// Applies the state every row shares: the current theme, and a context
-    /// menu bound to the concrete row view so menu actions (eg. Copy as Image)
-    /// can render it without querying snapshots or indexes.
     private func prepare(_ rowView: MessageListRowView, for entry: Entry) {
         rowView.theme = theme
-        rowView.contextMenuProvider = { [weak self, weak rowView] pointInRowContentView in
+        rowView.contextMenuProvider = { [weak self, weak rowView] pointInRow in
             guard let self, let rowView else { return nil }
-            let pointInListView = listView.convert(pointInRowContentView, from: rowView.contentView)
-            guard !hasActivatedEventOnLabel(location: pointInListView) else { return nil }
-            return contextMenu(for: entry, referenceView: rowView)
+            let pointInList = listView.convert(pointInRow, from: rowView.contentView)
+            return hasActivatedEventOnLabel(location: pointInList) ? nil : contextMenu(for: entry, referenceView: rowView)
+        }
+        if session != nil {
+            rowView.accessibilityCustomActions = accessibilityCustomActions(for: entry)
+        } else {
+            rowView.accessibilityCustomActions = nil
         }
     }
 
     private func hasActivatedEventOnLabel(location: CGPoint) -> Bool {
-        var lookup: [UIView] = listView.subviews
-        while !lookup.isEmpty {
-            let view = lookup.removeFirst()
-            lookup.append(contentsOf: view.subviews)
-            if let label = view as? TextLabelView {
-                if label.selectionRange != nil {
-                    if label.selectionContains(location, from: listView) {
-                        Logger.ui.debugFile("event is activate on \(label)")
-                        return true
-                    }
-                    label.clearSelection()
-                }
+        var active = false
+        listView.walkDescendants { view in
+            guard let label = view as? TextLabelView, label.selectionRange != nil else { return false }
+            if label.selectionContains(location, from: listView) {
+                active = true
+                return true
             }
+            label.clearSelection()
+            return false
         }
-        Logger.ui.debugFile("no event, returning false")
-        return false
+        return active
     }
 
-    private func contextMenu(for entry: Entry, referenceView: UIView?) -> UIMenu? {
-        let messageIdentifier: Message.ID
-        let representation: MessageRepresentation
-
-        switch entry {
-        case let .userContent(msgID, messageRepresentation, _):
-            messageIdentifier = msgID
-            representation = messageRepresentation
-        case let .aiContent(msgID, messageRepresentation):
-            messageIdentifier = msgID
-            representation = messageRepresentation
-        default:
+    func contextMenu(for entry: Entry, referenceView: UIView?) -> UIMenu? {
+        guard let resolved = MessageMenuExecutor.subjectAndFacts(for: entry, in: self) else {
             return nil
         }
+        if let referenceView, let messageID = referenceMessageID(for: entry) {
+            lastContextMenuReference = (messageID, WeakViewBox(referenceView))
+        }
+        messageMenuHost.place = resolved.place
+        let plan = MenuPlanner.plan(
+            subject: resolved.subject,
+            place: resolved.place,
+            surface: .contextMenu,
+            facts: resolved.facts,
+        )
+        guard !plan.isEmpty else { return nil }
+        return messageMenuHost.makeRenderer(for: resolved.subject).menu(for: plan)
+    }
 
-        return buildMenu(
-            for: messageIdentifier,
-            representation: representation,
-            referenceView: referenceView,
+    func accessibilityCustomActions(for entry: Entry) -> [UIAccessibilityCustomAction] {
+        guard let resolved = MessageMenuExecutor.subjectAndFacts(for: entry, in: self) else {
+            return []
+        }
+        messageMenuHost.place = resolved.place
+        return messageMenuHost.accessibilityCustomActions(
+            for: resolved.subject,
+            facts: resolved.facts,
         )
     }
 
-    /// Opens the trace behind a summary in a sheet, which follows the run
-    /// while it stays open (`updateOpenTrace`).
+    func findRichEditor() -> RichEditorView? {
+        if let chatView = ancestor(of: ChatView.self) {
+            return chatView.editor
+        }
+        var editor: RichEditorView?
+        window?.walkDescendants { view in
+            guard let found = view as? RichEditorView else { return false }
+            editor = found
+            return true
+        }
+        return editor
+    }
+
+    func resolvedReferenceView(for messageID: Message.ID, entryID: String) -> UIView? {
+        if let cached = lastContextMenuReference, cached.id == messageID, let view = cached.view.view {
+            return view
+        }
+        return listView.rowView(for: entryID)
+    }
+
+    func attachmentMenuContext(for messageID: Message.ID) -> MessageAttachmentMenuContext {
+        let isReadOnly = MessageMenuExecutor.isSessionReadOnly(session)
+        let conversationID = session?.id ?? ""
+        return MessageAttachmentMenuContext(
+            messageID: messageID,
+            conversationID: conversationID,
+            isFailedMigrationReadOnly: isReadOnly,
+            onAddToInput: { [weak self] item in
+                guard let self,
+                      !MessageMenuExecutor.isSessionReadOnly(session),
+                      let editor = findRichEditor()
+                else { return }
+                if editor.importMessageAttachment(item) != nil {
+                    Indicator.present(title: "Added", preset: .done, referencingView: self)
+                }
+            },
+            findFile: { [weak self] in await self?.session?.engine?.lookAgain(for: $0, of: messageID) ?? .here(nil) },
+            viewControllerProvider: { [weak self] in self?.parentViewController },
+        )
+    }
+
+    private func referenceMessageID(for entry: Entry) -> Message.ID? {
+        switch entry {
+        case let .userContent(id, _, _), let .aiContent(id, _, _), let .error(id, _, _), let .toolAttachments(id, _):
+            return id
+        default:
+            return nil
+        }
+    }
+
+    private func presentErrorDetails(_ details: String, from sourceView: UIView, at sourceRect: CGRect) {
+        guard let parentViewController, parentViewController.presentedViewController == nil else { return }
+        parentViewController.present(ErrorDetailController(details: details, sourceView: sourceView, sourceRect: sourceRect), animated: true)
+    }
+
+    private func presentPreviousVersions(for messageID: Message.ID) {
+        guard let message = session.message(for: messageID) else { return }
+        let versions = session.previousVersions(of: message)
+        guard !versions.isEmpty else { return }
+        // A look at what was there: its menus change nothing, so they do not add to the input either.
+        var context = attachmentMenuContext(for: messageID)
+        context.onAddToInput = nil
+        context.findFile = { [weak self] in await self?.session?.engine?.lookAgain(for: $0, inVersionsOf: messageID) ?? .here(nil) }
+        let controller = PreviousVersionsController(versions: versions, theme: theme, attachmentMenuContext: context) { [weak self] in
+            self?.session.restorePreviousVersion(id: $0, for: messageID)
+        }
+        let initial = session.versionAttachments(for: messageID) { [weak controller] loaded in
+            controller?.updateAttachments(loaded)
+        }
+        if !initial.isEmpty { controller.updateAttachments(initial) }
+        presentModal(controller, closeButton: true)
+    }
+
     private func presentTrace(for summaryID: String) {
         guard let summary = currentSummary(withID: summaryID) else { return }
-        let controller = TraceController(summary: summary) { [weak self] messageID in
-            guard let self, let message = session.message(for: messageID) else { return nil }
+        let controller = TraceController(summary: summary) { [weak self] id in
+            guard let self, let message = session.message(for: id) else { return nil }
             return session.decodeToolRequestFromToolMessage(message)?.args
         }
         openTrace = controller
-        presentSheet(controller)
+        presentModal(controller, closeButton: true)
     }
 
     private func currentSummary(withID id: String) -> ActivitySummary? {
-        for entry in entries {
-            if case let .activity(summary) = entry, summary.id == id {
-                return summary
-            }
-        }
+        for case let .activity(summary) in entries where summary.id == id { return summary }
         return nil
     }
 
-    /// Shows the open trace's summary as the list now has it.
     func updateOpenTrace() {
-        guard let openTrace, let summary = currentSummary(withID: openTrace.summaryID) else { return }
-        openTrace.show(summary)
+        if let openTrace, let summary = currentSummary(withID: openTrace.summaryID) { openTrace.show(summary) }
     }
 
-    private func presentSheet(_ controller: UIViewController) {
+    private func presentModal(_ controller: UIViewController, closeButton: Bool = false, fixedSize: Bool = false) {
+        if closeButton {
+            let close = UIBarButtonItem.duoItem(
+                title: String(localized: "Close"),
+                symbol: "xmark",
+                accessibilityLabel: String(localized: "Close"),
+                priority: .high,
+                primaryAction: UIAction { [weak controller] _ in
+                    controller?.navigationController?.dismiss(animated: true)
+                },
+            )
+            controller.navigationItem.leftBarButtonItem = close
+        }
+        parentViewController?.presentOnTop(Self.modalHolder(for: controller, fixedSize: fixedSize), animated: true)
+    }
+
+    static func modalHolder(for controller: UIViewController, fixedSize: Bool) -> UIViewController {
         #if targetEnvironment(macCatalyst)
             let nav = UINavigationController(rootViewController: controller)
-            controller.navigationItem.leftBarButtonItem = UIBarButtonItem(
-                image: UIImage(systemName: "xmark"),
-                primaryAction: UIAction { [weak nav] _ in nav?.dismiss(animated: true) },
-            )
-            controller.navigationItem.leftBarButtonItem?.accessibilityLabel = String(localized: "Close")
-            let holder = AlertBaseController(
-                rootViewController: nav,
-                preferredWidth: 555,
-                preferredHeight: 555,
-            )
+            if fixedSize { nav.view.backgroundColor = .background }
+            let holder = AlertBaseController(rootViewController: nav, preferredWidth: 555, preferredHeight: 555)
             holder.shouldDismissWhenTappedAround = true
             holder.shouldDismissWhenEscapeKeyPressed = true
         #else
             let holder = FadeBarNavigationController(rootViewController: controller)
-            controller.navigationItem.leftBarButtonItem = UIBarButtonItem(
-                image: UIImage(systemName: "xmark"),
-                primaryAction: UIAction { [weak holder] _ in holder?.dismiss(animated: true) },
-            )
-            controller.navigationItem.leftBarButtonItem?.accessibilityLabel = String(localized: "Close")
+            if fixedSize {
+                holder.pinnedPreferredContentSize = CGSize(width: 555, height: 555)
+                holder.modalTransitionStyle = .coverVertical
+                holder.view.backgroundColor = .background
+            }
             holder.modalPresentationStyle = .formSheet
         #endif
-        parentViewController?.present(holder, animated: true)
-    }
-
-    private func buildMenu(
-        for messageIdentifier: Message.ID,
-        representation: MessageRepresentation,
-        referenceView: UIView?,
-    ) -> UIMenu {
-        UIMenu(children: [
-            UIMenu(options: [.displayInline], children: [
-                { () -> UIAction? in
-                    guard let message = session.message(for: messageIdentifier),
-                          message.role == .user,
-                          session.nearestUserMessage(beforeOrEqual: messageIdentifier) != nil
-                    else { return nil }
-                    return UIAction(title: String(localized: "Retry"), image: .init(systemName: "arrow.clockwise")) { [weak self] _ in
-                        guard let self else { return }
-                        session.retry(byClearAfter: messageIdentifier)
-                    }
-                }(),
-                { () -> UIAction? in
-                    guard let message = session.message(for: messageIdentifier),
-                          message.role == .user
-                    else { return nil }
-                    guard let editor = self.nearestEditor() else { return nil }
-                    return UIAction(title: String(localized: "Redo (Edit)"), image: .init(systemName: "arrow.clockwise")) { _ in
-                        let attachments: [RichEditorView.Object.Attachment] = self.session
-                            .attachments(for: messageIdentifier)
-                            .compactMap {
-                                guard let type: RichEditorView.Object.Attachment.AttachmentType = .init(rawValue: $0.type) else {
-                                    return nil
-                                }
-                                return RichEditorView.Object.Attachment(
-                                    id: .init(),
-                                    type: type,
-                                    name: $0.name,
-                                    previewImage: $0.previewImageData,
-                                    imageRepresentation: $0.imageRepresentation,
-                                    textRepresentation: $0.representedDocument,
-                                    storageSuffix: $0.storageSuffix,
-                                )
-                            }
-                        editor.refill(withText: message.document, attachments: attachments)
-                        self.session.deleteCurrentAndAfter(messageIdentifier: messageIdentifier)
-                        Task { @MainActor in
-                            editor.focus()
-                        }
-                    }
-                }(),
-                { () -> UIAction? in
-                    guard let message = session.message(for: messageIdentifier),
-                          message.role == .assistant,
-                          session.nearestUserMessage(beforeOrEqual: messageIdentifier) != nil
-                    else { return nil }
-                    return UIAction(title: String(localized: "Retry"), image: .init(systemName: "arrow.clockwise")) { [weak self] _ in
-                        guard let self else { return }
-                        session.retry(byClearAfter: messageIdentifier)
-                    }
-                }(),
-            ].compactMap(\.self)),
-            UIMenu(options: [.displayInline], children: [
-                UIAction(title: String(localized: "Copy"), image: .init(systemName: "doc.on.doc")) { _ in
-                    UIPasteboard.general.string = representation.content
-                    Indicator.present(
-                        title: "Copied",
-                        preset: .done,
-                        referencingView: self,
-                    )
-                },
-                UIAction(title: String(localized: "View Raw"), image: .init(systemName: "eye")) { [weak self] _ in
-                    self?.presentAndReturnDetailCodeController(
-                        code: .init(string: representation.content),
-                        language: "markdown",
-                        title: String(localized: "Raw Content"),
-                    )
-                },
-            ].compactMap(\.self)),
-            UIMenu(title: String(localized: "Rewrite"), image: .init(systemName: "arrow.uturn.left"), options: [], children: [
-                RewriteAction.allCases.map { action in
-                    UIAction(title: action.title, image: action.icon) { [weak self] _ in
-                        guard let self else { return }
-                        action.send(to: session, message: messageIdentifier, bindView: self)
-                    }
-                },
-            ].flatMap(\.self).compactMap(\.self)),
-            UIMenu(title: String(localized: "More"), image: .init(systemName: "ellipsis.circle"), children: [
-                UIMenu(title: String(localized: "More"), options: [.displayInline], children: [
-                    UIAction(title: String(localized: "Copy as Image"), image: .init(systemName: "text.below.photo")) { [weak self] _ in
-                        guard let self else { return }
-                        guard let rowView = referenceView else { return }
-                        let render = UIGraphicsImageRenderer(bounds: rowView.bounds)
-                        let image = render.image { ctx in
-                            rowView.layer.render(in: ctx.cgContext)
-                        }
-                        UIPasteboard.general.image = image
-                        Indicator.present(
-                            title: "Copied",
-                            preset: .done,
-                            referencingView: self,
-                        )
-                    },
-                ]),
-                UIMenu(options: [.displayInline], children: [
-                    UIAction(title: String(localized: "Edit"), image: .init(systemName: "pencil")) { [weak self] _ in
-                        let viewer = self?.presentAndReturnDetailCodeController(
-                            code: .init(string: representation.content),
-                            language: "markdown",
-                            title: String(localized: "Edit"),
-                        )
-                        guard let viewer = viewer as? CodeEditorController else {
-                            assertionFailure()
-                            return
-                        }
-                        viewer.collectEditedContent { [weak self] text in
-                            guard let self else { return }
-                            Logger.ui.infoFile("edited \(messageIdentifier) content: \(text)")
-                            session?.update(messageIdentifier: messageIdentifier, content: text)
-                        }
-                    },
-                    UIAction(title: String(localized: "Share"), image: .init(systemName: "doc.on.doc")) { [weak self] _ in
-                        guard let self else { return }
-                        DisposableExporter(data: Data(representation.content.utf8), pathExtension: "txt")
-                            .run(anchor: referenceView ?? self, mode: .text)
-                    },
-                ]),
-                UIMenu(options: [.displayInline], children: [
-                    UIAction(title: String(localized: "Delete"), image: .init(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-                        self?.session.delete(messageIdentifier: messageIdentifier)
-                    },
-                    UIAction(title: String(localized: "Delete w/ After"), image: .init(systemName: "trash"), attributes: .destructive) { [weak self] _ in
-                        self?.session?.deleteCurrentAndAfter(messageIdentifier: messageIdentifier)
-                    },
-                ]),
-            ]),
-        ])
+        return holder
     }
 
     @discardableResult
-    func presentAndReturnDetailCodeController(
-        code: NSAttributedString,
-        language: String?,
-        title: String
-    ) -> UIViewController {
-        let controller: UIViewController
-
-        if language?.lowercased() == "html" {
-            controller = HTMLPreviewController(content: code.string)
-        } else {
-            controller = CodeEditorController(language: language, text: code.string)
-            controller.title = title
-        }
-
-        #if targetEnvironment(macCatalyst)
-            let size = ModalWindowSize.resolve(in: parentViewController?.view.window)
-            let nav = UINavigationController(rootViewController: controller)
-            nav.view.backgroundColor = .background
-            let holder = AlertBaseController(
-                rootViewController: nav,
-                preferredWidth: size.width,
-                preferredHeight: size.height,
-            )
-            holder.shouldDismissWhenTappedAround = true
-            holder.shouldDismissWhenEscapeKeyPressed = true
-        #else
-            let holder = FadeBarNavigationController(rootViewController: controller)
-            holder.preferredContentSize = .init(width: 555, height: 555 - holder.navigationBar.frame.height)
-            holder.modalTransitionStyle = .coverVertical
-            holder.modalPresentationStyle = .formSheet
-            holder.view.backgroundColor = .background
-        #endif
-        parentViewController?.present(holder, animated: true)
+    func presentAndReturnDetailCodeController(code: NSAttributedString, language: String?, title: String) -> UIViewController {
+        let controller: UIViewController = language?.lowercased() == "html"
+            ? HTMLPreviewController(content: code.string)
+            : CodeEditorController(language: language, text: code.string).with { $0.title = title }
+        presentModal(controller, fixedSize: true)
         return controller
-    }
-}
-
-private extension UIView {
-    func nearestEditor() -> RichEditorView? {
-        var views = window?.subviews ?? []
-        var index = 0
-        repeat {
-            let view = views[index]
-            if let editor = view as? RichEditorView {
-                return editor
-            }
-            views.append(contentsOf: view.subviews)
-            index += 1
-        } while index < views.count
-        return nil
     }
 }

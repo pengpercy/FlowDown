@@ -9,9 +9,6 @@ name: Test
 # against a local captured fixture server.
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
     paths:
       - "FlowDown/**"
@@ -24,13 +21,31 @@ on:
       - "Makefile"
       - "Package.resolved"
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  lint:
+    if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
+    name: Repo Invariant Lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Run Repo Invariant Lint
+        run: make lint
+
   test:
     if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'housekeeping/') }}
     name: Unit Tests
+    needs: lint
     runs-on: macos-26
     permissions:
       contents: read
@@ -51,8 +66,51 @@ jobs:
       - name: Resolve Packages
         run: make package-resolve
 
+      # xcodebuild hands TEST_RUNNER_X to the tests as X.
       - name: Run Unit Tests
+        env:
+          TEST_RUNNER_FLOWDOWN_ON_GITHUB: "1"
         run: make test-unit
+
+      # Seed generation, the request parity counts and the other conversation file results (xcbeautify drops
+      # what tests print, so the tests also write them to this file).
+      - name: Show Conversation File Results
+        if: success() || failure()
+        run: cat /tmp/fdconv-out/summary.log || echo "/tmp/fdconv-out/summary.log is missing"
+
+      # The unit tests generate the seed database in /tmp/fdseed-out/seed and write the converted conversation
+      # files (samples and the seed database's) to /tmp/fdconv-out; pi's own session code, at a pinned commit,
+      # must read them as FlowDown does.
+      - name: Set Up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.3"
+
+      - name: Check Converted Conversations with pi
+        env:
+          PI_COMMIT: 1b90f0ea608bd989628467b7f00320e58948ba4d
+        run: |
+          set -o pipefail
+          git init -q /tmp/pi-repo
+          git -C /tmp/pi-repo fetch -q --depth 1 https://github.com/earendil-works/pi "$PI_COMMIT"
+          git -C /tmp/pi-repo checkout -q FETCH_HEAD
+          bun Resources/DevKit/scripts/fdconv_pi_compat.ts /tmp/pi-repo /tmp/fdconv-out /tmp/fdconv-pi-report.json 2>&1 | tee /tmp/fdconv-pi-compat.log
+
+      # Generated seed bytes differ between runs (row ids, the app's clock), so a failure is reproduced from
+      # what this run generated: the seed database with its manifest, the converted files and pi's report.
+      # Recordings only: the export drops model, server and sync tables, no token is in it.
+      - name: Upload Seed Database and Converted Conversations
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fdconv-seed-and-output
+          path: |
+            /tmp/fdseed-out/seed
+            /tmp/fdconv-out
+            /tmp/fdconv-pi-compat.log
+            /tmp/fdconv-pi-report.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload Test Results
         if: always()
@@ -61,6 +119,7 @@ jobs:
           name: test-results
           path: |
             ~/Library/Developer/Xcode/DerivedData/*/Logs/Test/*.xcresult
+            /tmp/flowdown-deriveddata/Logs/Test/*.xcresult
           if-no-files-found: warn
           retention-days: 7
 

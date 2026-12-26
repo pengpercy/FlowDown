@@ -1,129 +1,92 @@
-//
-//  InferenceIntentHandler.swift
-//  FlowDown
-//
-//  Created by qaq on 4/11/2025.
-//
-
 import AppIntents
 import ChatClientKit
 import Foundation
 import Storage
 import UIKit
-import UniformTypeIdentifiers
 
 enum InferenceIntentHandler {
+    /// Utility shortcuts use `.isolated` so user chat personas never leak into
+    /// deterministic output or cause slow reasoning inside Shortcuts' ~30s timeout.
+    enum SystemPromptMode: Equatable {
+        case applicationDefault
+        case isolated(String)
+        case template(prompt: String, inheritApplicationPrompt: Bool)
+    }
+
+    enum QuickReplyTitleSource: Equatable {
+        case userMessage
+        case custom(String?)
+    }
+
     struct Options {
         let allowsImages: Bool
-        let allowsAudio: Bool
-        let saveToConversation: Bool
-        let enableMemory: Bool
-        /// When set, the model must answer through this single tool; the
-        /// returned value is the raw JSON arguments of that call. Requires a
-        /// model with tool call capability and bypasses memory tools.
-        let forcedTool: ChatRequestBody.Tool?
+        var allowsAudio: Bool = false
+        var allowsAttachments: Bool = false
+        var enableWebReader: Bool = false
+        var saveToConversation: Bool = false
+        var forcedTool: ChatRequestBody.Tool? = nil
+        var titleSource: QuickReplyTitleSource = .userMessage
+        var systemPromptMode: SystemPromptMode = .applicationDefault
+    }
 
-        init(
-            allowsImages: Bool,
-            allowsAudio: Bool = false,
-            saveToConversation: Bool = false,
-            enableMemory: Bool = false,
-            forcedTool: ChatRequestBody.Tool? = nil,
-        ) {
-            self.allowsImages = allowsImages
-            self.allowsAudio = allowsAudio
-            self.saveToConversation = saveToConversation
-            self.enableMemory = enableMemory
-            self.forcedTool = forcedTool
-        }
+    struct ExecutionResult {
+        let response: String
+        let persistedDocument: String
+        let reasoning: String
+        let attachments: [RichEditorView.Object.Attachment]
+        let modelIdentifier: ModelManager.ModelIdentifier
     }
 
     struct Dependencies {
-        var resolveModelIdentifier: (ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier = {
-            try InferenceIntentHandler.resolveModelIdentifier(model: $0)
+        var resolveModelIdentifier: @MainActor (ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier = { try ShortcutsModelCatalog.resolveModelIdentifier(explicit: $0) }
+        var modelCapabilities: @MainActor (ModelManager.ModelIdentifier) -> Set<ModelCapabilities> = { ModelManager.shared.modelCapabilities(identifier: $0) }
+        var preparePrompt: @MainActor () -> String = { InferenceIntentHandler.preparePrompt() }
+        var streamingInfer: (ModelManager.ModelIdentifier, [ChatRequestBody.Message], [ChatRequestBody.Tool]?, ChatRequestBody.ToolChoice?) async throws -> AsyncThrowingStream<ChatResponseChunk, Error> = {
+            // Bypass UI throttling and fail fast on dropped connections to fit Shortcuts' ~30s limit.
+            try await ModelManager.shared.streamingInfer(with: $0, input: $1, tools: $2, toolChoice: $3, failsOnCollectedErrors: true, throttleForUI: false)
         }
-
-        var modelCapabilities: (ModelManager.ModelIdentifier) -> Set<ModelCapabilities> = {
-            ModelManager.shared.modelCapabilities(identifier: $0)
+        var persistConversation: @MainActor (ModelManager.ModelIdentifier, String, [RichEditorView.Object.Attachment], String, String, Date, String?) async -> Void = {
+            _ = await InferenceIntentHandler.persistQuickReplyConversation(modelIdentifier: $0, userMessage: $1, attachments: $2, response: $3, reasoning: $4, date: $5, titleSource: $6)
         }
+        var webReaderToolSet: () -> ModelToolSet = { ModelToolSet(tools: [MTWebScraperTool()]) }
 
-        var preparePrompt: () -> String = {
-            InferenceIntentHandler.preparePrompt()
-        }
-
-        var enabledToolsProvider: () -> [any ModelTool] = {
-            ModelToolsManager.shared.enabledTools.map { $0 as any ModelTool }
-        }
-
-        var shouldExposeMemory: (Bool, [any ModelTool]) -> Bool = { modelWillExecuteTools, enabledTools in
-            ModelToolsManager.shouldExposeMemory(
-                modelWillExecuteTools: modelWillExecuteTools,
-                enabledTools: enabledTools,
-            )
-        }
-
-        var proactiveMemoryContextProvider: () async -> String? = {
-            await MemoryStore.shared.formattedProactiveMemoryContext()
-        }
-
-        var memoryWritingToolsProvider: () -> [any ModelTool] = {
-            ModelToolsManager.shared.enabledMemoryWritingTools.map { $0 as any ModelTool }
-        }
-
-        var streamingInfer: (
-            ModelManager.ModelIdentifier,
-            [ChatRequestBody.Message],
-            [ChatRequestBody.Tool]?,
-            ChatRequestBody.ToolChoice?
-        ) async throws -> AsyncThrowingStream<ChatResponseChunk, Error> = { modelID, input, tools, toolChoice in
-            try await ModelManager.shared.streamingInfer(
-                with: modelID,
-                input: input,
-                tools: tools,
-                toolChoice: toolChoice,
-            )
-        }
-
-        var executeMemoryWritingToolCalls: ([ToolRequest], ModelToolSet) async -> Void = { toolCalls, toolSet in
-            await InferenceIntentHandler.executeMemoryWritingToolCalls(toolCalls, using: toolSet)
-        }
-
-        var persistConversation: @MainActor (
-            ModelManager.ModelIdentifier,
-            String,
-            [RichEditorView.Object.Attachment],
-            String,
-            String,
-            Date,
-        ) -> Void = { modelIdentifier, userMessage, attachments, response, reasoning, date in
-            InferenceIntentHandler.persistQuickReplyConversation(
-                modelIdentifier: modelIdentifier,
-                userMessage: userMessage,
-                attachments: attachments,
-                response: response,
-                reasoning: reasoning,
-                date: date,
-            )
-        }
-
-        var clock: () -> Date = { Date() }
-
-        static var live: Self {
-            .init()
-        }
+        static var live: Self { .init() }
     }
 
-    private struct PreparedImageResources {
-        let contentPart: ChatRequestBody.Message.ContentPart
-        let attachment: RichEditorView.Object.Attachment
-    }
-
-    private struct PreparedAudioResources {
-        let contentParts: [ChatRequestBody.Message.ContentPart]
-        let attachment: RichEditorView.Object.Attachment
-    }
-
+    /// Cap headless Web Reader rounds to stay comfortably inside Shortcuts' ~30s timeout.
+    static let maxHeadlessToolRounds = 4
+    static let quickReplyIconEmoji = "💨"
     static var defaultDependencies: Dependencies = .live
+
+    /// Precedence: custom system prompt > selected template > application default.
+    @MainActor
+    static func resolveConversationalPromptMode(
+        customSystemPrompt: String?,
+        templateEntity: ShortcutsEntities.ChatTemplateEntity?,
+        templateLookup: ((ChatTemplate.ID) -> ChatTemplate?)? = nil,
+    ) throws -> SystemPromptMode {
+        if let custom = customSystemPrompt?.nilIfEmpty { return .isolated(custom) }
+        guard let templateEntity else { return .applicationDefault }
+        let resolvedTemplate: ChatTemplate?
+        if let templateLookup {
+            resolvedTemplate = templateLookup(templateEntity.id)
+        } else {
+            try ShortcutEnvironmentGuard.ensureBootstrapped()
+            resolvedTemplate = ChatTemplateManager.shared.template(for: templateEntity.id)
+        }
+        guard let resolvedTemplate else { throw ShortcutError.templateUnavailable }
+        return .template(prompt: resolvedTemplate.prompt, inheritApplicationPrompt: resolvedTemplate.inheritApplicationPrompt)
+    }
+
+    static func runTextTransform(
+        model: ShortcutsEntities.ModelEntity?,
+        text: String,
+        directive: String,
+    ) async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        guard let trimmed = text.nilIfEmpty else { throw ShortcutError.emptyMessage }
+        let response = try await execute(model: model, message: trimmed, image: nil, audio: nil, options: .init(allowsImages: false, systemPromptMode: .isolated(directive)))
+        return .result(value: response, dialog: .verbatim(response))
+    }
 
     static func execute(
         model: ShortcutsEntities.ModelEntity?,
@@ -133,392 +96,316 @@ enum InferenceIntentHandler {
         options: Options,
         dependencies: Dependencies? = nil,
     ) async throws -> String {
+        try await execute(model: model, message: message, images: image.map { [$0] } ?? [], audio: audio, attachments: [], options: options, dependencies: dependencies)
+    }
+
+    static func execute(
+        model: ShortcutsEntities.ModelEntity?,
+        message: String,
+        images: [IntentFile],
+        audio: IntentFile?,
+        attachments: [IntentFile] = [],
+        options: Options,
+        dependencies: Dependencies? = nil,
+    ) async throws -> String {
+        try await executeDetailed(
+            model: model, message: message, images: images, audio: audio, attachments: attachments,
+            priorMessages: nil, includeAttachmentsInResult: options.saveToConversation, options: options, dependencies: dependencies,
+        ).response
+    }
+
+    static func executeDetailed(
+        model: ShortcutsEntities.ModelEntity?,
+        message: String,
+        images: [IntentFile],
+        audio: IntentFile?,
+        attachments: [IntentFile] = [],
+        priorMessages: [ChatRequestBody.Message]? = nil,
+        includeAttachmentsInResult: Bool = false,
+        options: Options,
+        dependencies: Dependencies? = nil,
+    ) async throws -> ExecutionResult {
         let dependencies = dependencies ?? defaultDependencies
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasImage = image != nil
-        let hasAudio = audio != nil
-
-        if trimmedMessage.isEmpty,
-           !(options.allowsImages && hasImage),
-           !(options.allowsAudio && hasAudio)
-        {
+        if trimmedMessage.isEmpty, !(options.allowsImages && !images.isEmpty), !(options.allowsAudio && audio != nil), !(options.allowsAttachments && !attachments.isEmpty) {
             throw ShortcutError.emptyMessage
         }
+        // Before anything is sent: a first upgrade may turn out to wait for the person, and the answer could not be saved.
+        if options.saveToConversation { try await ShortcutEnvironmentGuard.conversationsListed() }
 
-        let modelIdentifier = try dependencies.resolveModelIdentifier(model)
-        let modelCapabilities = await MainActor.run {
-            dependencies.modelCapabilities(modelIdentifier)
+        let (modelIdentifier, modelCapabilities) = try await MainActor.run { () throws -> (ModelManager.ModelIdentifier, Set<ModelCapabilities>) in
+            let id = try dependencies.resolveModelIdentifier(model)
+            return (id, dependencies.modelCapabilities(id))
         }
-        if options.forcedTool != nil, !modelCapabilities.contains(.tool) {
-            throw ShortcutError.toolCallNotSupportedByModel
+        if options.forcedTool != nil, !modelCapabilities.contains(.tool) { throw ShortcutError.toolCallNotSupportedByModel }
+
+        var requestMessages: [ChatRequestBody.Message]
+        if let priorMessages {
+            requestMessages = priorMessages
+        } else {
+            let prompts = await buildSystemPrompts(mode: options.systemPromptMode, prepareAppPrompt: dependencies.preparePrompt)
+            requestMessages = prompts.map { .system(content: .text($0)) }
         }
-        let prompt = dependencies.preparePrompt()
-
-        var requestMessages: [ChatRequestBody.Message] = []
-        if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            requestMessages.append(.system(content: .text(prompt)))
-        }
-
-        var proactiveMemoryProvided = false
-        var memoryWritingTools: [any ModelTool] = []
-        let enabledTools = dependencies.enabledToolsProvider()
-        let shouldExposeMemory = options.forcedTool == nil
-            && dependencies.shouldExposeMemory(options.enableMemory, enabledTools)
-
-        if shouldExposeMemory {
-            if let memoryContext = await dependencies.proactiveMemoryContextProvider(),
-               !memoryContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                proactiveMemoryProvided = true
-                requestMessages.append(.system(content: .text(memoryContext)))
-            }
-            if modelCapabilities.contains(.tool) {
-                let guidance = ConversationSystemPromptBuilder.toolGuidance(
-                    includesMemoryTools: true,
-                    proactiveMemoryProvided: proactiveMemoryProvided,
-                )
-                requestMessages.append(.system(content: .text(guidance)))
-                memoryWritingTools = dependencies.memoryWritingToolsProvider()
-            }
-        }
-
+        let shouldBuildAttachments = options.saveToConversation || includeAttachmentsInResult
         var attachmentsForConversation: [RichEditorView.Object.Attachment] = []
         var contentParts: [ChatRequestBody.Message.ContentPart] = []
-        if let image {
+
+        if !attachments.isEmpty {
+            guard options.allowsAttachments else { throw ShortcutError.invalidAttachment }
+            for file in attachments {
+                let textAttachment = try ShortcutFileReader.readTextAttachment(from: file)
+                requestMessages.append(.user(content: .text("[\(textAttachment.name)]\n\(textAttachment.textRepresentation)")))
+                if shouldBuildAttachments { attachmentsForConversation.append(textAttachment) }
+            }
+        }
+        if !images.isEmpty {
             guard options.allowsImages else { throw ShortcutError.imageNotAllowed }
             guard modelCapabilities.contains(.visual) else { throw ShortcutError.imageNotSupportedByModel }
-            let resources = try prepareImageResources(from: image)
-            contentParts.append(resources.contentPart)
-            attachmentsForConversation.append(resources.attachment)
+            for image in images {
+                let (part, attachment) = try prepareImage(from: image, buildAttachment: shouldBuildAttachments)
+                contentParts.append(part)
+                if let attachment { attachmentsForConversation.append(attachment) }
+            }
         }
         if let audio {
             guard options.allowsAudio else { throw ShortcutError.audioNotAllowed }
             guard modelCapabilities.contains(.auditory) else { throw ShortcutError.audioNotSupportedByModel }
-            let resources = try await prepareAudioResources(from: audio)
-            contentParts.append(contentsOf: resources.contentParts)
-            attachmentsForConversation.append(resources.attachment)
+            let (parts, attachment) = try await prepareAudio(from: audio, buildAttachment: shouldBuildAttachments)
+            contentParts.append(contentsOf: parts)
+            if let attachment { attachmentsForConversation.append(attachment) }
         }
 
-        let userMessage: ChatRequestBody.Message
         if !trimmedMessage.isEmpty {
-            if contentParts.isEmpty {
-                userMessage = .user(content: .text(trimmedMessage))
-            } else {
-                contentParts.append(.text(trimmedMessage))
-                userMessage = .user(content: .parts(contentParts))
-            }
+            requestMessages.append(.user(content: contentParts.isEmpty ? .text(trimmedMessage) : .parts(contentParts + [.text(trimmedMessage)])))
         } else if !contentParts.isEmpty {
-            userMessage = .user(content: .parts(contentParts))
-        } else {
+            requestMessages.append(.user(content: .parts(contentParts)))
+        } else if attachments.isEmpty {
             throw ShortcutError.emptyMessage
         }
 
-        requestMessages.append(userMessage)
+        var activeHeadlessToolSet: ModelToolSet?
+        var toolDefinitions: [ChatRequestBody.Tool]?
 
-        let memoryToolSet = ModelToolSet(tools: memoryWritingTools)
-        var toolDefinitions = memoryToolSet.definitions
-        var toolChoice: ChatRequestBody.ToolChoice?
         if let forcedTool = options.forcedTool {
+            // No tool_choice: thinking models reject a forced choice, so the prompt asks for the call instead.
             toolDefinitions = [forcedTool]
-            switch forcedTool {
-            case let .function(name, _, _, _):
-                toolChoice = .function(name: name)
+        } else if options.enableWebReader, modelCapabilities.contains(.tool) {
+            let toolSet = dependencies.webReaderToolSet()
+            if !toolSet.isEmpty {
+                activeHeadlessToolSet = toolSet
+                toolDefinitions = toolSet.definitions
+                let systemEnd = requestMessages.prefix {
+                    if case .system = $0 { return true }
+                    return false
+                }.count
+                requestMessages.insert(.system(content: .text(ConversationSystemPromptBuilder.toolGuidance)), at: systemEnd)
             }
         }
-        let inference = try await dependencies.streamingInfer(
-            modelIdentifier,
-            requestMessages,
-            toolDefinitions,
-            toolChoice
-        )
 
         var content = ""
-        var reasoningContent = ""
+        var reasoning = ""
         var toolRequests: [ToolRequest] = []
-        for try await chunk in inference {
-            switch chunk {
-            case let .text(value):
-                content += value
-            case let .reasoning(value):
-                reasoningContent += value
-            case let .tool(call):
-                toolRequests.append(call)
-            case .image:
-                break
+        var toolRounds = 0
+
+        while true {
+            content = ""
+            reasoning = ""
+            toolRequests = []
+
+            do {
+                let stream = try await dependencies.streamingInfer(modelIdentifier, requestMessages, toolDefinitions, nil)
+                for try await chunk in stream {
+                    switch chunk {
+                    case let .text(value): content += value
+                    case let .reasoning(value): reasoning += value
+                    case let .tool(call): toolRequests.append(call)
+                    case .image: break
+                    }
+                }
+            } catch {
+                if modelIdentifier == PrivateCloudComputeCenter.modelIdentifier, let failureText = PrivateCloudComputeCenter.shared.failureText(from: error) {
+                    throw ShortcutError.inferenceFailed(failureText)
+                }
+                throw error
             }
+
+            guard let activeHeadlessToolSet, !toolRequests.isEmpty, toolRounds < Self.maxHeadlessToolRounds else { break }
+
+            let normalizedCalls = toolRequests.map { ToolCallArgumentRepair.normalize(request: $0, using: toolDefinitions) }
+            requestMessages.append(.assistant(
+                content: content.nilIfEmpty != nil ? .text(content) : nil,
+                toolCalls: normalizedCalls.map { .init(id: $0.id, function: .init(name: $0.name, arguments: $0.args), extraFields: $0.extraFields) },
+                reasoning: reasoning.nilIfEmpty,
+            ))
+            for request in normalizedCalls {
+                let output = await executeHeadlessToolCall(request, toolSet: activeHeadlessToolSet)
+                requestMessages.append(.tool(content: .text(output), toolCallID: request.id))
+            }
+            toolRounds += 1
         }
 
         if let forcedTool = options.forcedTool {
-            guard case let .function(forcedName, _, _, _) = forcedTool,
-                  let call = toolRequests.first(where: { $0.name == forcedName })
-            else {
+            guard case let .function(forcedName, _, _, _) = forcedTool, let call = toolRequests.first(where: { $0.name == forcedName }) else {
                 throw ShortcutError.emptyResponse
             }
-            return call.args
+            return ExecutionResult(response: call.args, persistedDocument: call.args, reasoning: "", attachments: attachmentsForConversation, modelIdentifier: modelIdentifier)
         }
 
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedReasoning = reasoningContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
         var response = trimmedContent.isEmpty ? trimmedReasoning : trimmedContent
+        var persistedDocument = trimmedContent
 
         if response.isEmpty {
-            if toolRequests.isEmpty {
-                throw ShortcutError.emptyResponse
-            } else {
-                response = String(localized: "Executed \(toolRequests.count) tool calls")
-            }
-        }
-
-        if !memoryToolSet.isEmpty, !toolRequests.isEmpty {
-            await dependencies.executeMemoryWritingToolCalls(toolRequests, memoryToolSet)
+            guard !toolRequests.isEmpty else { throw ShortcutError.emptyResponse }
+            response = String(localized: "Executed \(toolRequests.count) tool calls")
+            persistedDocument = response
+        } else if trimmedContent.isEmpty, !trimmedReasoning.isEmpty {
+            // Avoid duplicating reasoning text into both `document` and `reasoningContent`.
+            persistedDocument = String(localized: "Thinking finished without output any content.")
         }
 
         if options.saveToConversation {
-            let now = dependencies.clock()
-            await dependencies.persistConversation(
-                modelIdentifier,
-                trimmedMessage,
-                attachmentsForConversation,
-                response,
-                trimmedReasoning,
-                now,
-            )
-        }
-
-        return response
-    }
-
-    static func resolveModelIdentifier(model: ShortcutsEntities.ModelEntity?) throws -> ModelManager.ModelIdentifier {
-        if let model {
-            return model.id
-        }
-
-        let manager = ModelManager.shared
-
-        let defaultConversationModel = ModelManager.ModelIdentifier.defaultModelForConversation
-        if !defaultConversationModel.isEmpty {
-            return defaultConversationModel
-        }
-
-        if let firstCloud = manager.cloudModels.value.first(where: { !$0.id.isEmpty })?.id {
-            return firstCloud
-        }
-
-        if let firstLocal = manager.localModels.value.first(where: { !$0.id.isEmpty })?.id {
-            return firstLocal
-        }
-
-        if #available(iOS 26.0, macCatalyst 26.0, *), AppleIntelligenceModel.shared.isAvailable {
-            return AppleIntelligenceModel.shared.modelIdentifier
-        }
-
-        throw ShortcutError.modelUnavailable
-    }
-
-    static func preparePrompt() -> String {
-        let manager = ModelManager.shared
-        var prompt = manager.defaultPrompt.createPrompt()
-        let additional = manager.additionalPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !additional.isEmpty {
-            if prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                prompt = additional
-            } else {
-                prompt += "\n" + additional
+            let resolvedTitleSource: String? = switch options.titleSource {
+            case .userMessage: trimmedMessage
+            case let .custom(hint): hint
             }
-        }
-        return prompt
-    }
-
-    private static func prepareImageResources(from file: IntentFile) throws -> PreparedImageResources {
-        var data = file.data
-        if data.isEmpty, let url = file.fileURL {
-            data = try Data(contentsOf: url)
+            await dependencies.persistConversation(modelIdentifier, trimmedMessage, attachmentsForConversation, persistedDocument, trimmedReasoning, Date(), resolvedTitleSource)
         }
 
-        guard !data.isEmpty, let image = UIImage(data: data) else {
-            throw ShortcutError.invalidImage
-        }
-
-        // Compress and normalize before sending or storing
-        let compressedData = image.prepareAttachment() ?? data
-        guard let compressedImage = UIImage(data: compressedData) else {
-            throw ShortcutError.invalidImage
-        }
-
-        let processedForRequest = resize(image: compressedImage, maxDimension: 1024)
-        let requestData: Data
-        let mimeType: String
-        if let jpegData = processedForRequest.jpegData(compressionQuality: 0.8) {
-            requestData = jpegData
-            mimeType = "image/jpeg"
-        } else if let pngData = processedForRequest.pngData() {
-            requestData = pngData
-            mimeType = "image/png"
-        } else {
-            throw ShortcutError.invalidImage
-        }
-
-        let base64 = requestData.base64EncodedString()
-        guard let url = URL(string: "data:\(mimeType);base64,\(base64)") else {
-            throw ShortcutError.invalidImage
-        }
-
-        let previewImage = resize(image: compressedImage, maxDimension: 320)
-        let previewData = previewImage.jpegData(compressionQuality: 0.7)
-            ?? previewImage.pngData()
-            ?? Data()
-        let attachmentName = file.filename.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? String(localized: "Image")
-
-        let attachment = RichEditorView.Object.Attachment(
-            type: .image,
-            name: attachmentName,
-            previewImage: previewData,
-            imageRepresentation: compressedData,
-            textRepresentation: "",
-            storageSuffix: UUID().uuidString,
-        )
-
-        return PreparedImageResources(contentPart: .imageURL(url), attachment: attachment)
-    }
-
-    private static func prepareAudioResources(from file: IntentFile) async throws -> PreparedAudioResources {
-        var data = file.data
-        if data.isEmpty, let url = file.fileURL {
-            data = try Data(contentsOf: url)
-        }
-
-        guard !data.isEmpty else {
-            throw ShortcutError.invalidAudio
-        }
-
-        let transcoded = try await AudioTranscoder.transcode(
-            data: data,
-            fileExtension: inferredAudioFileExtension(from: file),
-            output: .compressedQualityWAV,
-        )
-        let format = transcoded.format.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty?.lowercased() ?? "wav"
-        let attachment = try await RichEditorView.Object.Attachment.makeAudioAttachment(
-            transcoded: transcoded,
-            storage: nil,
-            suggestedName: file.filename.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-        )
-        let base64 = transcoded.data.base64EncodedString()
-
-        var metadataLines = ["[\(attachment.name)]"]
-        let details = attachment.textRepresentation.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !details.isEmpty {
-            metadataLines.append(details)
-        }
-
-        let contentParts: [ChatRequestBody.Message.ContentPart] = [
-            .audioBase64(base64, format: format),
-            .text(metadataLines.joined(separator: "\n")),
-        ]
-
-        return PreparedAudioResources(contentParts: contentParts, attachment: attachment)
-    }
-
-    private static func inferredAudioFileExtension(from file: IntentFile) -> String? {
-        if let url = file.fileURL {
-            let ext = url.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !ext.isEmpty {
-                return ext
-            }
-        }
-
-        let filename = file.filename.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let dotIndex = filename.lastIndex(of: "."),
-              dotIndex < filename.index(before: filename.endIndex)
-        else { return nil }
-
-        let suffixStart = filename.index(after: dotIndex)
-        let ext = filename[suffixStart...].trimmingCharacters(in: .whitespacesAndNewlines)
-        return ext.isEmpty ? nil : ext
-    }
-
-    static func resize(image: UIImage, maxDimension: CGFloat) -> UIImage {
-        let largestSide = max(image.size.width, image.size.height)
-        guard largestSide > maxDimension else { return image }
-
-        let scale = maxDimension / largestSide
-        let newSize = CGSize(width: image.size.width * scale, height: image.size.height * scale)
-
-        UIGraphicsBeginImageContextWithOptions(newSize, false, 1)
-        defer { UIGraphicsEndImageContext() }
-        image.draw(in: CGRect(origin: .zero, size: newSize))
-        return UIGraphicsGetImageFromCurrentImageContext() ?? image
+        return ExecutionResult(response: response, persistedDocument: persistedDocument, reasoning: trimmedReasoning, attachments: attachmentsForConversation, modelIdentifier: modelIdentifier)
     }
 
     @MainActor
-    private static func persistQuickReplyConversation(
+    static func preparePrompt() -> String {
+        guard AppEnvironment.isBootstrapped else { return "" }
+        let manager = ModelManager.shared
+        return [manager.defaultPrompt.createPrompt(), manager.additionalPrompt].compactMap(\.nilIfEmpty).joined(separator: "\n")
+    }
+
+    static func quickReplyTitle(from titleSource: String?, date: Date, locale: Locale = .current) -> String {
+        if let titleSource, let prefix = ConversationFallbackTitle.make(from: titleSource) { return prefix }
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return String(format: String(localized: "Quick Reply %@"), formatter.string(from: date))
+    }
+
+    @discardableResult
+    @MainActor
+    static func persistQuickReplyConversation(
         modelIdentifier: ModelManager.ModelIdentifier,
         userMessage: String,
         attachments: [RichEditorView.Object.Attachment],
         response: String,
         reasoning: String,
         date: Date,
-    ) {
-        let formatter = DateFormatter()
-        formatter.locale = .current
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        let suffix = formatter.string(from: date)
-
-        let titleFormat = String(
-            localized: "Quick Reply %@",
-        )
-        let title = String(format: titleFormat, suffix)
-
-        let iconData = "💨".textToImage(size: 128)?.pngData() ?? Data()
-
+        titleSource: String?,
+    ) async -> Conversation {
+        await ConversationManager.shared.conversationFilesListed()
+        let title = quickReplyTitle(from: titleSource, date: date)
+        let iconData = ConversationIcon.data(emoji: quickReplyIconEmoji)
+        // The model that answers when none is chosen is no choice: the conversation follows the default model then.
+        let isChosenModel = !modelIdentifier.isEmpty && modelIdentifier != (try? ShortcutsModelCatalog.resolveModelIdentifier(explicit: nil))
         let conversation = ConversationManager.shared.createNewConversation { conv in
             conv.update(\.icon, to: iconData)
             conv.update(\.title, to: title)
             conv.update(\.shouldAutoRename, to: false)
-            if !modelIdentifier.isEmpty {
-                conv.update(\.modelId, to: modelIdentifier)
-            }
+            if isChosenModel { conv.update(\.modelId, to: modelIdentifier) }
         }
-
+        if isChosenModel { ConversationManager.shared.chooseModel(modelIdentifier, for: conversation.id) }
         let session = ConversationSessionManager.shared.session(for: conversation.id)
-        let userContent = userMessage.isEmpty
-            ? String(localized: "Attachment shared via Shortcut.")
-            : userMessage
+        appendShortcutExchange(to: session, userMessage: userMessage, attachments: attachments, response: response, reasoning: reasoning)
+        await flushConversationFile(for: conversation.id)
+        return conversation
+    }
 
-        let userMessageObject = session.appendNewMessage(role: .user) {
-            $0.update(\.document, to: userContent)
+    /// Waits without blocking the main thread until a 6.0 conversation has finished opening and every queued write on
+    /// its serial queue has hit disk, so background Shortcuts never lose writes on suspension (step 3, commit 3.6; Ato
+    /// 5757 H4).
+    static func flushConversationFile(for conversationID: Conversation.ID) async {
+        if let session = await MainActor.run(body: { ConversationSessionManager.shared.cachedSession(for: conversationID) }) {
+            await session.waitUntilOpen()
         }
+        _ = try? await DataAreaQueue.conversation(conversationID).perform {}
+    }
 
-        if !attachments.isEmpty {
-            session.addAttachments(attachments, to: userMessageObject)
-        }
-
+    @MainActor
+    static func appendShortcutExchange(
+        to session: ConversationSession,
+        userMessage: String,
+        attachments: [RichEditorView.Object.Attachment],
+        response: String,
+        reasoning: String,
+        applyFallbackTitle: Bool = false,
+    ) {
+        let userContent = userMessage.isEmpty ? String(localized: "Attachment shared via Shortcut.") : userMessage
+        let userMessageObject = session.appendNewMessage(role: .user) { $0.update(\.document, to: userContent) }
+        if !attachments.isEmpty { session.addAttachments(attachments, to: userMessageObject) }
         session.appendNewMessage(role: .assistant) {
             $0.update(\.document, to: response)
-            if !reasoning.isEmpty {
-                $0.update(\.reasoningContent, to: reasoning)
-            }
+            if !reasoning.isEmpty { $0.update(\.reasoningContent, to: reasoning) }
         }
-
+        if applyFallbackTitle { session.applyFallbackTitleIfNeeded() }
         session.save()
         session.notifyMessagesDidChange()
     }
+}
 
-    /// Memory tools reach no private data, so they run without a card;
-    /// anything that would ask is skipped, since Shortcuts has no one to ask.
-    private static func executeMemoryWritingToolCalls(_ toolCalls: [ToolRequest], using toolSet: ModelToolSet) async {
-        for request in toolCalls {
-            guard let call = toolSet.resolve(request) else { continue }
-            guard !ModelToolAuthorization.needsApproval(call.tool) else {
-                Logger.model.errorFile("skipped \(call.tool.functionName): it needs approval")
-                continue
-            }
-            do {
-                _ = try await call.tool.execute(call.arguments, context: .headless)
-            } catch {
-                Logger.model.errorFile("Memory tool \(call.tool.functionName) failed: \(error.localizedDescription)")
-            }
+private extension InferenceIntentHandler {
+    static func buildSystemPrompts(mode: SystemPromptMode, prepareAppPrompt: @escaping @MainActor () -> String) async -> [String] {
+        func fetchAppPrompt() async -> String? { await MainActor.run { prepareAppPrompt().nilIfEmpty } }
+        switch mode {
+        case .applicationDefault: return await fetchAppPrompt().map { [$0] } ?? []
+        case let .isolated(prompt): return prompt.nilIfEmpty.map { [$0] } ?? []
+        case let .template(prompt, inheritApp):
+            return [inheritApp ? await fetchAppPrompt() : nil, prompt.nilIfEmpty].compactMap { $0 }
         }
+    }
+
+    static func executeHeadlessToolCall(_ request: ToolRequest, toolSet: ModelToolSet) async -> String {
+        guard let call = toolSet.resolve(request) else { return "No tool named \(request.name) is available. Call one of the provided tools instead." }
+        guard call.tool.access == .general else { return "Tool \(request.name) requires interactive confirmation and cannot run in Shortcuts." }
+        do {
+            return try await call.tool.execute(call.arguments, context: .headless).modelText
+        } catch {
+            return "Tool execution failed. Reason: \(error.localizedDescription)"
+        }
+    }
+
+    static func prepareImage(from file: IntentFile, buildAttachment: Bool) throws -> (ChatRequestBody.Message.ContentPart, RichEditorView.Object.Attachment?) {
+        let data = try ShortcutFileReader.readNonEmptyData(from: file, invalidError: .invalidImage)
+        guard let processed = ImageAttachmentProcessor.process(data: data),
+              let requestData = ImageAttachmentProcessor.jpegThumbnail(from: processed.data, maxPixelSize: 1024, quality: ImageAttachmentProcessor.jpegCompressionQuality),
+              let url = URL(string: "data:image/jpeg;base64,\(requestData.base64EncodedString())")
+        else { throw ShortcutError.invalidImage }
+        let attachment: RichEditorView.Object.Attachment? = buildAttachment ? RichEditorView.Object.Attachment(
+            type: .image,
+            name: file.filename.nilIfEmpty ?? String(localized: "Image"),
+            previewImage: ImageAttachmentProcessor.previewData(for: processed.data) ?? Data(),
+            imageRepresentation: processed.data,
+            textRepresentation: "",
+            storageSuffix: UUID().uuidString,
+        ) : nil
+        return (.imageURL(url), attachment)
+    }
+
+    static func prepareAudio(from file: IntentFile, buildAttachment: Bool) async throws -> ([ChatRequestBody.Message.ContentPart], RichEditorView.Object.Attachment?) {
+        let transcoded = try await ShortcutFileReader.transcodeAudio(from: file, output: .compressedQualityWAV)
+        let format = transcoded.format.nilIfEmpty?.lowercased() ?? "wav"
+        var metadataLines: [String] = []
+        let attachment: RichEditorView.Object.Attachment?
+        if buildAttachment {
+            let created = try await RichEditorView.Object.Attachment.makeAudioAttachment(transcoded: transcoded, storage: nil, suggestedName: file.filename.nilIfEmpty)
+            attachment = created
+            metadataLines.append("[\(created.name)]")
+            if let details = created.textRepresentation.nilIfEmpty { metadataLines.append(details) }
+        } else {
+            attachment = nil
+            let name = file.filename.nilIfEmpty ?? String(localized: "Audio Clip")
+            metadataLines.append("[\(name)]")
+        }
+        return ([.audioBase64(transcoded.data.base64EncodedString(), format: format), .text(metadataLines.joined(separator: "\n"))], attachment)
     }
 }

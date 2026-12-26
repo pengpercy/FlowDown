@@ -1,328 +1,335 @@
-//
-//  AppDelegate+Menu.swift
-//  FlowDown
-//
-//  Created by Alan Ye on 6/27/25.
-//
-
-import AlertController
-import OrderedCollections
 import Storage
 import UIKit
 
 extension AppDelegate {
-    // MARK: - Menu Building
-
     override func buildMenu(with builder: UIMenuBuilder) {
         super.buildMenu(with: builder)
         guard builder.system == UIMenuSystem.main else { return }
-
-        builder.insertChild(
-            UIMenu(
-                title: "",
-                options: .displayInline,
-                children: [
-                    UIKeyCommand(
-                        title: String(localized: "New Chat"),
-                        action: #selector(requestNewChatFromMenu(_:)),
-                        input: "n",
-                        modifierFlags: .command,
-                    ),
-                    UIMenu(
-                        title: String(localized: "New Chat with Template"),
-                        options: .displayInline,
-                        children: Self.buildTemplateMenuItems(target: self),
-                    ),
-                ],
-            ),
-            atStartOfMenu: .file,
-        )
-        builder.insertChild(
-            UIMenu(
-                title: "",
-                options: .displayInline,
-                children: [
-                    UIKeyCommand(
-                        title: String(localized: "Delete Chat"),
-                        action: #selector(deleteConversationFromMenu(_:)),
-                        input: "\u{8}",
-                        modifierFlags: [.command, .shift],
-                    ),
-                ],
-            ),
-            atEndOfMenu: .file,
-        )
-
-        if UpdateManager.shared.canCheckForUpdates {
-            builder.insertSibling(
-                UIMenu(
-                    title: "",
-                    options: .displayInline,
-                    children: [
-                        UIKeyCommand(
-                            title: String(localized: "Check for Updates..."),
-                            action: #selector(checkForUpdatesFromMenu(_:)),
-                            input: "u",
-                            modifierFlags: [.command, .shift],
-                        ),
-                    ],
-                ),
-                afterMenu: .preferences,
-            )
-        }
-
-        builder.insertSibling(
-            UIMenu(
-                title: "",
-                options: .displayInline,
-                children: [
-                    UIKeyCommand(
-                        title: String(localized: "Settings..."),
-                        action: #selector(openSettingsFromMenu(_:)),
-                        input: ",",
-                        modifierFlags: .command,
-                    ),
-                ],
-            ),
-            afterMenu: .preferences,
-        )
-
-        #if targetEnvironment(macCatalyst)
-            builder.replace(
-                menu: .close,
-                with: UIMenu(
-                    title: "",
-                    options: .displayInline,
-                    children: [
-                        UIKeyCommand(
-                            title: String(localized: "Close"),
-                            action: #selector(requestAppExitFromMenu(_:)),
-                            input: "w",
-                            modifierFlags: .command,
-                        ),
-                    ],
-                ),
-            )
-
-            builder.replace(
-                menu: .quit,
-                with: UIMenu(
-                    title: "",
-                    options: .displayInline,
-                    children: [
-                        UIKeyCommand(
-                            title: String(localized: "Exit"),
-                            action: #selector(requestAppExitFromMenu(_:)),
-                            input: "q",
-                            modifierFlags: .command,
-                        ),
-                    ],
-                ),
-            )
-        #endif
-
-        builder.insertChild(
-            UIMenu(
-                title: "",
-                options: .displayInline,
-                children: [
-                    UIKeyCommand(
-                        title: String(localized: "Search…"),
-                        action: #selector(searchConversationsFromMenu(_:)),
-                        input: "f",
-                        modifierFlags: [.command, .shift],
-                    ),
-                ],
-            ),
-            atStartOfMenu: .edit,
-        )
-        builder.insertChild(
-            UIMenu(
-                title: "",
-                options: .displayInline,
-                children: [
-                    UIKeyCommand(
-                        title: String(localized: "Previous Conversation"),
-                        action: #selector(selectPreviousConversationFromMenu(_:)),
-                        input: UIKeyCommand.inputUpArrow,
-                        modifierFlags: [.command, .alternate],
-                    ),
-                    UIKeyCommand(
-                        title: String(localized: "Next Conversation"),
-                        action: #selector(selectNextConversationFromMenu(_:)),
-                        input: UIKeyCommand.inputDownArrow,
-                        modifierFlags: [.command, .alternate],
-                    ),
-                    UIKeyCommand(
-                        title: String(localized: "Toggle Sidebar"),
-                        action: #selector(toggleSidebarFromMenu(_:)),
-                        input: "/",
-                        modifierFlags: [.control, .shift],
-                    ),
-                ],
-            ),
-            atStartOfMenu: .view,
-        )
+        MenuCommands.buildMainMenu(with: builder, target: self)
     }
 
-    // MARK: - Template Menu
-
-    private static func buildTemplateMenuItems(target: AppDelegate) -> [UIMenuElement] {
-        let templates = Array(ChatTemplateManager.shared.templates.values)
-        guard !templates.isEmpty else {
-            return [UIAction(title: String(localized: "No Chat Templates"), attributes: .disabled, handler: { _ in })]
-        }
-        var items: [UIMenuElement] = []
-        for (idx, template) in templates.enumerated() {
-            let title = template.name
-            let action = #selector(AppDelegate.requestNewChatWithTemplateFromMenu(_:))
-            let propertyList = template.id.uuidString
-            if idx < 9 {
-                let keyInput = String(idx + 1)
-                items.append(
-                    UIKeyCommand(
-                        title: title,
-                        action: action,
-                        input: keyInput,
-                        modifierFlags: [.command, .alternate],
-                        propertyList: propertyList,
-                    ),
-                )
-            } else {
-                items.append(
-                    UIAction(
-                        title: title,
-                        handler: { _ in
-                            target.requestNewChatWithTemplateFromMenuWithID(propertyList)
-                        },
-                    ),
-                )
-            }
-        }
-        return items
+    override func validate(_ command: UICommand) {
+        super.validate(command)
+        guard let actionID = MenuCommands.actionID(for: command.action) else { return }
+        MenuCommands.applyValidation(to: command, action: actionID, state: currentCommandState())
     }
-
-    // MARK: - Menu Actions
 
     var mainWindow: UIWindow? {
-        let windowScenes = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-        let windows = windowScenes.flatMap(\.windows)
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         return windows.first(where: \.isKeyWindow) ?? windows.first
     }
 
-    @objc func checkForUpdatesFromMenu(_: Any?) {
-        UpdateManager.shared.anchor(mainWindow?.rootViewController?.view ?? .init())
-        UpdateManager.shared.performUpdateCheckFromUI()
+    private var mainController: MainController? { mainWindow?.rootViewController as? MainController }
+
+    func currentCommandState(
+        for controller: MainController? = nil,
+        window: UIWindow? = nil,
+    ) -> MenuCommands.CommandState {
+        let resolvedWindow = window ?? mainWindow
+        let resolvedMain = controller ?? (resolvedWindow?.rootViewController as? MainController)
+        let hasModal = resolvedMain?.presentedViewController != nil
+        let isEditing = MenuCommands.isEditingText(in: resolvedWindow)
+        let hasTemplates = !ChatTemplateManager.shared.templates.isEmpty
+        let canCheckUpdates = UpdateManager.shared.canCheckForUpdates
+
+        let orderedIDs = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
+        guard let mainVC = resolvedMain,
+              let convID = mainVC.chatView.conversationIdentifier,
+              let conversation = ConversationManager.shared.conversation(identifier: convID)
+        else {
+            return MenuCommands.CommandState(
+                hasActiveConversation: false,
+                conversationCount: orderedIDs.count,
+                hasModalPresentation: hasModal,
+                isEditingText: isEditing,
+                canCheckForUpdates: canCheckUpdates,
+                hasTemplates: hasTemplates,
+            )
+        }
+
+        let ref = MenuConversationRef.from(conversation: conversation)
+        let cachedSession = ConversationSessionManager.shared.cachedSession(for: convID)
+        let isReadOnly = ref.isFailedMigrationReadOnly || mainVC.chatView.isReadOnlyMigrationFallback
+        let isRunning = ref.isRunning || ConversationSessionManager.shared.isSessionExecuting(convID)
+        let hasRetryable = MessageMenuExecutor.latestRetryableMessageID(in: cachedSession) != nil
+        let modelID = mainVC.chatView.modelIdentifier() ?? cachedSession?.models.chat ?? .defaultModelForConversation
+        let supportsTools = !modelID.isEmpty && ModelManager.shared.modelCapabilities(identifier: modelID).contains(.tool)
+        let toolsEnabled = supportsTools && mainVC.chatView.editor.quickSettingBar.toolsToggle.isOn
+
+        return MenuCommands.CommandState(
+            hasActiveConversation: true,
+            conversationCount: orderedIDs.count,
+            activeConversationIndex: orderedIDs.firstIndex(of: convID),
+            isConversationEmpty: ref.isEmpty,
+            isConversationFavorite: ref.isFavorite,
+            isConversationRunning: isRunning,
+            isFailedMigrationReadOnly: isReadOnly,
+            hasRetryableMessage: hasRetryable,
+            modelSupportsTools: supportsTools,
+            isToolsEnabled: toolsEnabled,
+            hasModalPresentation: hasModal,
+            isEditingText: isEditing,
+            canCheckForUpdates: canCheckUpdates,
+            hasTemplates: hasTemplates,
+        )
     }
+
+    // MARK: - File Commands
 
     @objc func requestNewChatFromMenu(_: Any?) {
-        (mainWindow?.rootViewController as? MainController)?.requestNewChat()
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        mainVC.requestNewChat()
     }
-
-    @objc func searchConversationsFromMenu(_: Any?) {
-        (mainWindow?.rootViewController as? MainController)?.searchConversationsFromMenu()
-    }
-
-    @objc func openSettingsFromMenu(_: Any?) {
-        (mainWindow?.rootViewController as? MainController)?.openSettings()
-    }
-
-    #if targetEnvironment(macCatalyst)
-        @objc func requestAppExitFromMenu(_: Any?) {
-            requestApplicationExit()
-        }
-    #endif
 
     @objc func requestNewChatWithTemplateFromMenu(_ sender: UICommand) {
-        guard let templateID = sender.propertyList as? String else { return }
-        requestNewChatWithTemplateFromMenuWithID(templateID)
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        if let templateID = sender.propertyList as? String {
+            requestNewChatWithTemplateFromMenuWithID(templateID, in: mainVC)
+        }
     }
 
-    func requestNewChatWithTemplateFromMenuWithID(_ templateID: String) {
+    func requestNewChatWithTemplateFromMenuWithID(_ templateID: String, in controller: MainController? = nil) {
         guard let id = UUID(uuidString: templateID),
               let template = ChatTemplateManager.shared.template(for: id)
         else { return }
         let conversationID = ChatTemplateManager.shared.createConversationFromTemplate(template)
-        if let mainVC = mainWindow?.rootViewController as? MainController {
-            ChatSelection.shared.select(conversationID)
-            mainVC.chatView.use(conversation: conversationID) {
-                mainVC.chatView.focusEditor()
-            }
+        if let mainVC = controller ?? mainController {
+            selectAndFocus(conversationID, in: mainVC)
         }
     }
 
-    private func withCurrentConversation(
-        _ block: (MainController, Conversation.ID) -> Void,
-    ) {
-        guard let mainVC = mainWindow?.rootViewController as? MainController,
-              let conversationID = mainVC.chatView.conversationIdentifier,
-              ConversationManager.shared.conversation(identifier: conversationID) != nil
-        else {
-            return
-        }
-        block(mainVC, conversationID)
+    @objc func duplicateConversationFromMenu(_: Any?) {
+        performConversationMenuAction(.duplicateConversation)
+    }
+
+    @objc func exportConversationMarkdownFromMenu(_: Any?) {
+        performConversationMenuAction(.exportConversationMarkdown)
+    }
+
+    @objc func exportConversationPlainTextFromMenu(_: Any?) {
+        performConversationMenuAction(.exportConversationPlainText)
+    }
+
+    @objc func exportConversationFileFromMenu(_: Any?) {
+        performConversationMenuAction(.exportConversationFile)
+    }
+
+    @objc func saveConversationImageFromMenu(_ sender: UICommand) {
+        let presetID = sender.propertyList as? String
+        performConversationMenuAction(.saveConversationImage, payloadID: presetID)
     }
 
     @objc func deleteConversationFromMenu(_: Any?) {
-        withCurrentConversation { _, conversationID in
-            let conversations = Self.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
-            let nextIdentifier: Conversation.ID? = {
-                guard let currentIndex = conversations.firstIndex(of: conversationID) else {
-                    return nil
-                }
-                if currentIndex + 1 < conversations.count {
-                    return conversations[currentIndex + 1]
-                } else if currentIndex > 0 {
-                    return conversations[currentIndex - 1]
-                } else {
-                    return nil
-                }
-            }()
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        performDeleteConversationFromMenu(in: mainVC)
+    }
 
-            ConversationManager.shared.deleteConversation(identifier: conversationID)
-            if let nextIdentifier {
-                ChatSelection.shared.select(nextIdentifier)
-            }
+    func performDeleteConversationFromMenu(in mainVC: MainController, host: MenuHost? = nil) {
+        guard let conversationID = mainVC.chatView.conversationIdentifier,
+              let conv = ConversationManager.shared.conversation(identifier: conversationID)
+        else { return }
+        var ref = MenuConversationRef.from(conversation: conv)
+        var facts = MenuFacts.forConversation(conv)
+        if mainVC.chatView.isReadOnlyMigrationFallback {
+            ref.isFailedMigrationReadOnly = true
+            facts.isFailedMigrationReadOnly = true
+        }
+        let subject = MenuSubject.conversation(ref)
+        let plan = MenuPlanner.plan(
+            subject: subject,
+            place: MenuPlace(screen: .chatTitleBar),
+            surface: .menuBar,
+            facts: facts,
+        )
+        guard let deleteItem = firstPlanItem(withAction: .deleteConversation, in: plan) else { return }
+        let resolvedHost = host ?? makeMenuCommandHost(for: mainVC)
+        resolvedHost.execute(deleteItem, subject: subject)
+    }
+
+    // MARK: - Edit & Conversation Commands
+
+    @objc func searchConversationsFromMenu(_: Any?) {
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        mainVC.searchConversationsFromMenu()
+    }
+
+    @objc func focusInputFromMenu(_: Any?) {
+        withCurrentConversation { mainVC, _ in
+            guard !mainVC.chatView.isReadOnlyMigrationFallback else { return }
+            mainVC.chatView.focusEditor()
         }
     }
 
-    @objc func selectPreviousConversationFromMenu(_: Any?) {
-        selectAdjacentConversation(offset: -1)
+    @objc func toggleFavoriteConversationFromMenu(_: Any?) {
+        withCurrentConversation { mainVC, conversationID in
+            guard let conv = ConversationManager.shared.conversation(identifier: conversationID) else { return }
+            let ref = MenuConversationRef.from(conversation: conv)
+            guard !ref.isFailedMigrationReadOnly, !mainVC.chatView.isReadOnlyMigrationFallback else { return }
+            let action: MenuActionID = ref.isFavorite ? .unfavoriteConversation : .favoriteConversation
+            executePlannedConversationAction(action, conversation: conv, in: mainVC)
+        }
     }
 
-    @objc func selectNextConversationFromMenu(_: Any?) {
-        selectAdjacentConversation(offset: 1)
+    @objc func renameConversationFromMenu(_: Any?) {
+        performConversationMenuAction(.renameConversation)
+    }
+
+    @objc func compressConversationFromMenu(_: Any?) {
+        performConversationMenuAction(.compressConversation)
+    }
+
+    @objc func retryLatestMessageFromMenu(_: Any?) {
+        withCurrentConversation { mainVC, conversationID in
+            guard !mainVC.chatView.isReadOnlyMigrationFallback else { return }
+            let session = ConversationSessionManager.shared.cachedSession(for: conversationID)
+                ?? ConversationSessionManager.shared.session(for: conversationID)
+            _ = MessageMenuExecutor.retryLatestMessage(in: session)
+        }
+    }
+
+    @objc func terminateConversationFromMenu(_: Any?) {
+        performConversationMenuAction(.terminateConversation)
+    }
+
+    @objc func toggleToolsFromMenu(_: Any?) {
+        withCurrentConversation { mainVC, _ in
+            mainVC.chatView.toggleToolsFromMenu()
+        }
+    }
+
+    // MARK: - View & Application Commands
+
+    @objc func selectPreviousConversationFromMenu(_: Any?) { selectAdjacentConversation(offset: -1) }
+    @objc func selectNextConversationFromMenu(_: Any?) { selectAdjacentConversation(offset: 1) }
+
+    @objc func toggleSidebarFromMenu(_: Any?) {
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        mainVC.view.doWithAnimation { mainVC.isSidebarCollapsed.toggle() }
+    }
+
+    @objc func openSettingsFromMenu(_: Any?) {
+        guard let mainVC = mainController, mainVC.presentedViewController == nil else { return }
+        mainVC.openSettings()
+    }
+
+    @objc func checkForUpdatesFromMenu(_: Any?) {
+        guard mainController?.presentedViewController == nil else { return }
+        UpdateManager.shared.anchor(mainWindow?.rootViewController?.view ?? .init())
+        UpdateManager.shared.performUpdateCheckFromUI()
+    }
+
+    @objc func requestWindowCloseFromMenu(_: Any?) {
+        #if targetEnvironment(macCatalyst)
+            requestApplicationExit()
+        #endif
+    }
+
+    @objc func requestAppExitFromMenu(_: Any?) {
+        #if targetEnvironment(macCatalyst)
+            requestApplicationExit()
+        #endif
+    }
+
+    // MARK: - Helpers
+
+    func makeMenuCommandHost(for mainVC: MainController) -> MenuHost {
+        MenuHost.makeConversationHost(
+            viewController: mainVC,
+            place: MenuPlace(screen: .chatTitleBar),
+            anchorViewProvider: { [weak mainVC] in mainVC?.chatView.title.menuButton ?? mainVC?.view },
+            activeConversationIDProvider: { [weak mainVC] in
+                mainVC?.chatView.conversationIdentifier ?? ChatSelection.shared.latestSelection.identifier
+            },
+            onCreateNewChat: { [weak mainVC] in mainVC?.requestNewChat() },
+            onSelectConversation: { [weak mainVC] id in
+                guard let mainVC else { return }
+                ChatSelection.shared.select(id)
+                mainVC.chatView.use(conversation: id) { mainVC.chatView.focusEditor() }
+            },
+        )
+    }
+
+    private func performConversationMenuAction(_ action: MenuActionID, payloadID: String? = nil) {
+        withCurrentConversation { mainVC, conversationID in
+            guard let conv = ConversationManager.shared.conversation(identifier: conversationID) else { return }
+            executePlannedConversationAction(action, payloadID: payloadID, conversation: conv, in: mainVC)
+        }
+    }
+
+    private func executePlannedConversationAction(
+        _ action: MenuActionID,
+        payloadID: String? = nil,
+        conversation: Conversation,
+        in mainVC: MainController,
+    ) {
+        var ref = MenuConversationRef.from(conversation: conversation)
+        var facts = MenuFacts.forConversation(conversation)
+        if mainVC.chatView.isReadOnlyMigrationFallback {
+            ref.isFailedMigrationReadOnly = true
+            facts.isFailedMigrationReadOnly = true
+        }
+        let subject = MenuSubject.conversation(ref)
+        let plan = MenuPlanner.plan(
+            subject: subject,
+            place: MenuPlace(screen: .chatTitleBar),
+            surface: .menuBar,
+            facts: facts,
+        )
+        guard let item = firstPlanItem(withAction: action, payloadID: payloadID, in: plan) else { return }
+        makeMenuCommandHost(for: mainVC).execute(item, subject: subject)
+    }
+
+    private func firstPlanItem(
+        withAction action: MenuActionID,
+        payloadID: String? = nil,
+        in plan: MenuPlan,
+    ) -> MenuPlanItem? {
+        for section in plan.sections {
+            for node in section {
+                switch node {
+                case let .item(item):
+                    if item.action == action, payloadID == nil || item.payloadID == payloadID {
+                        return item
+                    }
+                case let .submenu(submenu):
+                    for subSection in submenu.sections {
+                        for item in subSection {
+                            if item.action == action, payloadID == nil || item.payloadID == payloadID {
+                                return item
+                            }
+                        }
+                    }
+                case .pending:
+                    continue
+                }
+            }
+        }
+        return nil
     }
 
     private func selectAdjacentConversation(offset: Int) {
         withCurrentConversation { mainVC, conversationID in
-            let list = Self.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
-            guard let currentIndex = list.firstIndex(of: conversationID),
-                  list.indices.contains(currentIndex + offset)
-            else { return }
-            let adjacentID = list[currentIndex + offset]
-            ChatSelection.shared.select(adjacentID)
-            mainVC.chatView.use(conversation: adjacentID) {
-                mainVC.chatView.focusEditor()
-            }
+            let ordered = MenuCommands.sidebarOrderedIdentifiers(ConversationManager.shared.conversations.value.values)
+            guard let nextID = MenuCommands.adjacentConversationIdentifier(
+                from: conversationID,
+                offset: offset,
+                in: ordered,
+            ) else { return }
+            selectAndFocus(nextID, in: mainVC)
         }
     }
 
-    @objc func toggleSidebarFromMenu(_: Any?) {
-        if let mainVC = mainWindow?.rootViewController as? MainController {
-            mainVC.view.doWithAnimation { mainVC.isSidebarCollapsed.toggle() }
-        }
+    private func selectAndFocus(_ conversationID: Conversation.ID, in mainVC: MainController) {
+        ChatSelection.shared.select(conversationID)
+        mainVC.chatView.use(conversation: conversationID) { mainVC.chatView.focusEditor() }
     }
 
-    /// The order the sidebar shows, as built by
-    /// `ConversationSelectionView.updateDataSource`: favorites first, then the
-    /// rest. Both keep the creation-descending storage order the recent list
-    /// uses, so menu navigation steps through the rows in sidebar order.
-    static func sidebarOrderedIdentifiers(
-        _ conversations: some Collection<Conversation>,
-    ) -> [Conversation.ID] {
-        conversations.filter(\.isFavorite).map(\.id)
-            + conversations.filter { !$0.isFavorite }.map(\.id)
+    private func withCurrentConversation(_ block: (MainController, Conversation.ID) -> Void) {
+        guard let mainVC = mainController,
+              mainVC.presentedViewController == nil,
+              let conversationID = mainVC.chatView.conversationIdentifier,
+              ConversationManager.shared.conversation(identifier: conversationID) != nil
+        else { return }
+        block(mainVC, conversationID)
     }
 }
