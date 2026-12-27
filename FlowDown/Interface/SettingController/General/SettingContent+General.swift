@@ -17,6 +17,12 @@ extension SettingController.SettingContent {
             ])
             addFooter("The above setting only adjusts the text size in conversations. To change the font size globally, please go to the system settings, as this app follows the system’s font size preferences.")
 
+            addHeader("Code Blocks")
+            addRows([
+                CodeBlockCollapseSetting.displayBehaviorConfigurableObject,
+                CodeBlockCollapseSetting.lineLimitConfigurableObject,
+            ])
+
             addHeader("Chat")
             addRows([
                 ConfigurableObject(

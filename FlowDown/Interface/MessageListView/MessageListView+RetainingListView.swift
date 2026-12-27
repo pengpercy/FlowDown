@@ -152,13 +152,20 @@ extension MessageListView {
         private var entries: [Message.ID: (key: MarkdownCacheKey, view: MarkdownStreamView)] = [:]
         private var recentlyUsed: [Message.ID] = []
 
-        func view(for message: MessageRepresentation, theme: MarkdownTheme, content: () -> MarkdownContent) -> MarkdownStreamView {
+        func view(
+            for message: MessageRepresentation,
+            theme: MarkdownTheme,
+            codeBlockExpansionOverrides: [Int: Bool] = [:],
+            content: () -> MarkdownContent,
+        ) -> MarkdownStreamView {
             let key = MarkdownCacheKey(message: message, theme: theme)
             if let entry = entries[message.id], entry.key == key {
+                entry.view.codeBlockExpansionOverrides = codeBlockExpansionOverrides
                 touch(message.id)
                 return entry.view
             }
             let view = entries[message.id]?.view ?? ChatMarkdownView().with { $0.defersLayoutDuringContentUpdate = true }
+            view.codeBlockExpansionOverrides = codeBlockExpansionOverrides
             view.setContentImmediately(content(), theme: theme)
             entries[message.id] = (key, view)
             touch(message.id)

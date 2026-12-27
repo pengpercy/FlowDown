@@ -48,6 +48,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         EditorBehavior.subscribeToConfigurableItem()
         MarkdownTheme.subscribeToConfigurableItem()
         MessageContentWidth.subscribeToConfigurableItem()
+        CodeBlockCollapseSetting.subscribeToConfigurableItem()
         TranslationSettings.subscribeToConfigurableItem()
         ScrubberConfiguration.setup()
         ModelManager.removeRetiredSettings()

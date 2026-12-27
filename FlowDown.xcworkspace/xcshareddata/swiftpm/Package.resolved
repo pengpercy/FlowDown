@@ -164,10 +164,10 @@
     {
       "identity" : "markdownview",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Lakr233/MarkdownView",
+      "location" : "https://github.com/pengpercy/MarkdownView",
       "state" : {
-        "revision" : "8f565248e5fcfa0bc0d28c4a6796399d7536c197",
-        "version" : "4.9.3"
+        "revision" : "fcb65877a047a17b4fdf1967540e34b6424292de",
+        "version" : "4.9.3-flowdown.1"
       }
     },
     {

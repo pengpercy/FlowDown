@@ -84,6 +84,10 @@ extension MessageListView {
                     prepare(row, for: entry)
                     applyAttachmentLimits(to: row)
                     row.attachmentMenuContext = attachmentMenuContext(for: messageID)
+                    row.codeBlockExpansionOverrides = codeBlockExpansionOverrides[messageID] ?? [:]
+                    row.onCodeBlockExpansionChange = { [weak self] blockIndex, isExpanded in
+                        self?.codeBlockExpansionDidChange(for: messageID, blockIndex: blockIndex, isExpanded: isExpanded)
+                    }
                     let package = message.content.isEmpty ? nil : markdownPackageCache.package(for: message, theme: theme)
                     row.setMarkdownPackage(package, for: messageID, isStreaming: message.isStreaming)
                     row.setAttachments(attachments.items, for: messageID)
@@ -131,7 +135,11 @@ extension MessageListView {
             let textHeight: CGFloat
             if hasText {
                 let height = heightOnOwnRow(of: message, attachments: attachments, entry: entry, width: width, buildsRow: buildsRow)
-                    ?? markdownSizingViewPool.view(for: message, theme: theme) { markdownPackageCache.package(for: message, theme: theme) }.boundingSize(for: width).height
+                    ?? markdownSizingViewPool.view(
+                        for: message,
+                        theme: theme,
+                        codeBlockExpansionOverrides: codeBlockExpansionOverrides[message.id] ?? [:],
+                    ) { markdownPackageCache.package(for: message, theme: theme) }.boundingSize(for: width).height
                 textHeight = ceil(height)
             } else {
                 textHeight = 0
@@ -158,10 +166,16 @@ extension MessageListView {
         let row = AiMessageView()
         row.theme = theme
         applyAttachmentLimits(to: row)
+        row.codeBlockExpansionOverrides = codeBlockExpansionOverrides[message.id] ?? [:]
         row.setMarkdownPackage(package, for: message.id, isStreaming: false)
         row.setAttachments(attachments.items, for: message.id)
         row.setPreviousVersionCount(message.previousVersionCount, isStreaming: false)
         return row
+    }
+
+    private func codeBlockExpansionDidChange(for messageID: Message.ID, blockIndex: Int, isExpanded: Bool) {
+        codeBlockExpansionOverrides[messageID, default: [:]][blockIndex] = isExpanded
+        listView.invalidateLayout()
     }
 
     func prepareAiRow(

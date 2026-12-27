@@ -45,6 +45,26 @@
             }
 
             window.makeKeyAndVisible()
+            DispatchQueue.main.async { [weak self, weak windowScene] in
+                guard let self, let windowScene else { return }
+                centerWindow(in: windowScene)
+            }
+        }
+
+        private func centerWindow(in windowScene: UIWindowScene) {
+            let screenBounds = windowScene.screen.bounds
+            guard screenBounds.width > 0, screenBounds.height > 0 else { return }
+
+            let targetWidth = min(max(880, 740), min(1400, screenBounds.width - 80))
+            let targetHeight = min(max(660, 520), min(1000, screenBounds.height - 80))
+
+            let centeredFrame = CGRect(
+                x: floor(screenBounds.minX + (screenBounds.width - targetWidth) / 2),
+                y: floor(screenBounds.minY + (screenBounds.height - targetHeight) / 2),
+                width: targetWidth,
+                height: targetHeight,
+            )
+            windowScene.requestGeometryUpdate(.Mac(systemFrame: centeredFrame))
         }
 
         func sceneDidDisconnect(_: UIScene) {

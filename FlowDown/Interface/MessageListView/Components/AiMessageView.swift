@@ -41,11 +41,19 @@ final class AiMessageView: MessageListRowView, AttachmentRowView {
         get { attachmentsView.menuContext }
         set { attachmentsView.menuContext = newValue }
     }
+    var codeBlockExpansionOverrides: [Int: Bool] {
+        get { markdownView.codeBlockExpansionOverrides }
+        set { markdownView.codeBlockExpansionOverrides = newValue }
+    }
+    var onCodeBlockExpansionChange: ((_ blockIndex: Int, _ isExpanded: Bool) -> Void)?
     var onOpenPreviousVersions: (() -> Void)?
 
     override func setup() {
         attachmentsView.onPreview = { [weak self] item in
             if let self { previewDataSource = AttachmentsBar.presentReadOnlyPreview(for: item, from: self) }
+        }
+        markdownView.codeBlockExpansionDidChange = { [weak self] blockIndex, isExpanded in
+            self?.onCodeBlockExpansionChange?(blockIndex, isExpanded)
         }
         contentView.addSubview(markdownView)
         contentView.addSubview(attachmentsView)
@@ -156,6 +164,8 @@ final class AiMessageView: MessageListRowView, AttachmentRowView {
     override func prepareForReuse() {
         super.prepareForReuse()
         onOpenPreviousVersions = nil
+        onCodeBlockExpansionChange = nil
+        markdownView.codeBlockExpansionOverrides = [:]
         representedMessageID = nil
         attachmentsMessageID = nil
         representedPackage = nil
@@ -177,6 +187,15 @@ final class AiMessageView: MessageListRowView, AttachmentRowView {
     func updateTilesAfterListLayout() {
         let label = markdownView.textLabelView
         if let tiles = label.tiledDrawing, label.bounds.height > tiles.threshold { label.setNeedsLayout() }
+    }
+
+    func reloadMarkdownForCodeBlockSettings() {
+        markdownView.codeBlockExpansionOverrides = [:]
+        guard let package = representedPackage else { return }
+        typesetWidth = nil
+        markdownView.setContentImmediately(package)
+        settledPackage = package
+        setNeedsLayout()
     }
 
     func contentHeight(showing package: MarkdownContent, width: CGFloat) -> CGFloat? {

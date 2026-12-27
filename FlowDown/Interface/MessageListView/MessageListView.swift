@@ -107,6 +107,7 @@ final class MessageListView: UIView, UIScrollViewDelegate {
     private(set) lazy var messageMenuHost: MenuHost = MenuHost.makeMessageHost(for: self)
     var lastContextMenuReference: (id: Message.ID, view: WeakViewBox)?
     private(set) lazy var markdownSizingViewPool = MarkdownSizingViewPool()
+    var codeBlockExpansionOverrides: [Message.ID: [Int: Bool]] = [:]
 
     final class WeakViewBox {
         weak var view: UIView?
@@ -168,6 +169,15 @@ final class MessageListView: UIView, UIScrollViewDelegate {
         MessageContentWidth.didChange.sink { [weak self] _ in
             self?.listView.reloadData()
             self?.setNeedsLayout()
+        }.store(in: &viewCancellables)
+        CodeBlockCollapseSetting.settingsDidChange.receive(on: RunLoop.main).sink { [weak self] _ in
+            guard let self else { return }
+            codeBlockExpansionOverrides.removeAll()
+            markdownSizingViewPool.removeAll()
+            for case let row as AiMessageView in listView.mountedAndRetainedRows {
+                row.reloadMarkdownForCodeBlockSettings()
+            }
+            listView.reloadData()
         }.store(in: &viewCancellables)
     }
     @available(*, unavailable) required init?(coder _: NSCoder) { fatalError() }
