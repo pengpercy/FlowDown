@@ -26,16 +26,8 @@ concurrency:
 
 jobs:
   macos-dmg:
-    name: Prebuild DMG (${{ matrix.label }})
+    name: Prebuild macOS DMGs (arm64 + x86_64)
     runs-on: macos-26
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            label: apple-silicon
-          - arch: x86_64
-            label: intel
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -59,21 +51,40 @@ jobs:
           restore-keys: |
             flowdown-macos-${{ steps.xcode.outputs.version }}-swiftpm-
 
-      - name: Build Mac Catalyst ${{ matrix.arch }} DMG
+      - name: Build Mac Catalyst arm64 DMG
         env:
           DERIVED_DATA: ${{ github.workspace }}/.ci/DerivedData
         run: |
           VERSION=$(sed -n 's/^MARKETING_VERSION = \(.*\);$/\1/p' FlowDown/Configuration/Version.xcconfig)
           make release-macos-dmg \
-            ARCH="${{ matrix.arch }}" \
+            ARCH="arm64" \
             VERSION="${VERSION}" \
             CONFIGURATION=Release \
             DERIVED_DATA="${DERIVED_DATA}"
 
-      - name: Upload DMG
+      - name: Upload arm64 DMG
         uses: actions/upload-artifact@v7
         with:
-          name: macos-release-dmg-${{ matrix.arch }}
-          path: BuildArtifacts/FlowDown-*-${{ matrix.arch }}.dmg
+          name: macos-release-dmg-arm64
+          path: BuildArtifacts/FlowDown-*-arm64.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build Mac Catalyst x86_64 DMG
+        env:
+          DERIVED_DATA: ${{ github.workspace }}/.ci/DerivedData
+        run: |
+          VERSION=$(sed -n 's/^MARKETING_VERSION = \(.*\);$/\1/p' FlowDown/Configuration/Version.xcconfig)
+          make release-macos-dmg \
+            ARCH="x86_64" \
+            VERSION="${VERSION}" \
+            CONFIGURATION=Release \
+            DERIVED_DATA="${DERIVED_DATA}"
+
+      - name: Upload x86_64 DMG
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-release-dmg-x86_64
+          path: BuildArtifacts/FlowDown-*-x86_64.dmg
           if-no-files-found: error
           retention-days: 14

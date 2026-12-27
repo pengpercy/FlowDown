@@ -17,7 +17,7 @@ nonisolated enum AppEnvironment {
             legacyDatabase: any LegacyDatabaseReading,
             isRunningTests: Bool,
         ) -> AppEnvironment.Container {
-            #if DEBUG
+            #if DEBUG && !targetEnvironment(macCatalyst)
                 if !isRunningTests {
                     assert((Bundle.main.infoDictionary?["UIApplicationSupportsMultipleScenes"] as? Bool) == false)
                 }

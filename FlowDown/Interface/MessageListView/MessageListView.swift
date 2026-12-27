@@ -69,7 +69,11 @@ final class MessageListView: UIView, UIScrollViewDelegate {
 
     static func listRowInsets(for width: CGFloat) -> UIEdgeInsets { listRowInsets(for: width, contentWidth: MessageContentWidth.current) }
     static func listRowInsets(for width: CGFloat, contentWidth: MessageContentWidth) -> UIEdgeInsets {
-        let side = contentWidth == .compact ? max(rowHorizontalPadding, ((width - rowReadableWidth) / 2).rounded(.down)) : rowHorizontalPadding
+        let side = if let readableWidth = contentWidth.readableWidth {
+            max(rowHorizontalPadding, ((width - readableWidth) / 2).rounded(.down))
+        } else {
+            rowHorizontalPadding
+        }
         return UIEdgeInsets(top: 0, left: side, bottom: rowSpacing, right: side)
     }
 

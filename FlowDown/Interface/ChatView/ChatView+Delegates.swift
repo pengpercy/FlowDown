@@ -47,8 +47,7 @@ extension ChatView: RichEditorView.Delegate {
             }
             if hasNoFileModels {
                 parentViewController?.presentSimpleAlert(title: "Error", message: "You need to add a model to use.", cancel: "Cancel", confirm: "Add Model") {
-                    SettingController.setNextEntryPage(.modelManagement)
-                    self.parentViewController?.present(SettingController(), animated: true)
+                    SettingController.open(.modelManagement, from: self.parentViewController)
                 }
             } else {
                 parentViewController?.presentSimpleAlert(title: "Error", message: "You need to select a model to use.")
@@ -169,8 +168,7 @@ extension ChatView: RichEditorView.Delegate {
                 }
             }
             mcpActions.append(UIAction(title: String(localized: "Settings"), image: UIImage(systemName: "gear")) { [weak self] _ in
-                SettingController.setNextEntryPage(.tools)
-                self?.parentViewController?.present(SettingController(), animated: true)
+                SettingController.open(.tools, from: self?.parentViewController)
             })
             items.append(UIMenu(title: String(localized: "MCP Servers"), options: mcpServers.count < 5 ? [.displayInline] : [], children: mcpActions))
         }

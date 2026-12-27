@@ -140,7 +140,7 @@ class SettingButton: UIButton {
 
     @objc func buttonAction() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        parentViewController?.present(SettingController(), animated: true)
+        SettingController.open(nil, from: parentViewController)
     }
 }
 

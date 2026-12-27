@@ -247,7 +247,12 @@ class ChatView: UIView {
     }
 
     private func updateEditorWidth(for contentWidth: MessageContentWidth) {
-        if contentWidth == .compact { editorReadableWidthConstraint?.activate() } else { editorReadableWidthConstraint?.deactivate() }
+        if let maxWidth = contentWidth.editorReadableWidth {
+            editorReadableWidthConstraint?.update(offset: maxWidth)
+            editorReadableWidthConstraint?.activate()
+        } else {
+            editorReadableWidthConstraint?.deactivate()
+        }
         setNeedsLayout()
     }
 

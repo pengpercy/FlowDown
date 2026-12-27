@@ -216,6 +216,7 @@ final class MenuHost {
         facts: @escaping @MainActor () -> MenuFacts,
         previewProvider: UIContextMenuContentPreviewProvider? = nil,
         preferredElementOrder: UIContextMenuConfiguration.ElementOrder = .automatic,
+        augmentMenu: (@MainActor (UIMenu) -> UIMenu)? = nil,
     ) -> UIContextMenuConfiguration? {
         let plan = MenuPlanner.plan(
             subject: subject,
@@ -229,7 +230,8 @@ final class MenuHost {
             previewProvider: previewProvider,
         ) { [weak self] _ in
             guard let self else { return nil }
-            return makeRenderer(for: subject).menu(for: plan)
+            let menu = makeRenderer(for: subject).menu(for: plan)
+            return augmentMenu?(menu) ?? menu
         }
         if preferredElementOrder != .automatic {
             configuration.preferredMenuElementOrder = preferredElementOrder

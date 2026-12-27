@@ -118,6 +118,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         completionHandler(.noData)
     }
 
+    #if targetEnvironment(macCatalyst)
+        func application(
+            _: UIApplication,
+            configurationForConnecting connectingSceneSession: UISceneSession,
+            options: UIScene.ConnectionOptions,
+        ) -> UISceneConfiguration {
+            let isSettings = options.userActivities.contains { $0.activityType == SettingsSceneDelegate.activityType }
+            let name = isSettings ? SettingsSceneDelegate.configurationName : "Default Configuration"
+            return UISceneConfiguration(name: name, sessionRole: connectingSceneSession.role)
+        }
+    #endif
+
     #if os(iOS) && !targetEnvironment(macCatalyst)
         /// Unregisters `NSFilePresenter`s before iOS suspends the process and re-registers them on foreground return
         /// so cross-process coordinated writes from `FlowDownFileProvider` never cause `filecoordinationd` to SIGKILL

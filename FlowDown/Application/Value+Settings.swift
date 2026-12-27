@@ -103,20 +103,42 @@ extension MarkdownTheme {
 }
 
 enum MessageContentWidth: String, CaseIterable {
-    case compact, relaxed
+    case compact, balanced, relaxed
 
     static let storageKey = "app.appearance.message.content.width"
-    static let defaultValue: MessageContentWidth = .compact
+    static let defaultValue: MessageContentWidth = .balanced
     @MainActor private(set) static var current: MessageContentWidth = defaultValue
     @MainActor static let didChange = PassthroughSubject<MessageContentWidth, Never>()
     @MainActor private static var cancellables: Set<AnyCancellable> = []
 
-    var icon: String { self == .compact ? "text.justify" : "arrow.left.and.right" }
+    var icon: String {
+        switch self {
+        case .compact: "rectangle.compress.vertical"
+        case .balanced: "rectangle.center.inset.filled"
+        case .relaxed: "arrow.left.and.right"
+        }
+    }
+
     var title: String.LocalizationValue {
         switch self {
-        case .compact: "Compact"
-        case .relaxed: "Relaxed"
+        case .compact: "Narrow"
+        case .balanced: "Standard"
+        case .relaxed: "Full Width"
         }
+    }
+
+    /// Maximum readable width for message rows; `nil` fills the window.
+    var readableWidth: CGFloat? {
+        switch self {
+        case .compact: 730
+        case .balanced: 1080
+        case .relaxed: nil
+        }
+    }
+
+    /// Maximum width for the composer box (adds the 10 pt inset on each side to stay aligned with message rows).
+    var editorReadableWidth: CGFloat? {
+        readableWidth.map { $0 + 20 }
     }
 
     static let configurableObject = ConfigurableObject(

@@ -120,8 +120,7 @@ class Sidebar: UIView, NewChatButton.Delegate, SearchControllerOpenButton.Delega
             guard !MigrationFlow.showsRunningDeletion(from: presenter) else { return }
             MigrationFlow.present(from: presenter, entry: .progress)
         case .openDataSettings:
-            SettingController.setNextEntryPage(.dataControl)
-            presenter.present(SettingController(), animated: true)
+            SettingController.open(.dataControl, from: presenter)
         }
     }
 

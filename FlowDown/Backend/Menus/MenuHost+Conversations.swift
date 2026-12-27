@@ -391,9 +391,7 @@ struct ConversationMenuExecutor {
                             cancelTitle: "OK",
                             confirmTitle: "Edit",
                         ) {
-                            let setting = SettingController()
-                            SettingController.setNextEntryPage(.chatTemplateEditor(templateIdentifier: template.id))
-                            presenter.presentOnTop(setting, animated: true)
+                            SettingController.open(.chatTemplateEditor(templateIdentifier: template.id), from: presenter)
                         }
                     }
                 }

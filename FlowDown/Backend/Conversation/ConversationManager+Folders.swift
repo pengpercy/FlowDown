@@ -38,6 +38,7 @@ extension ConversationManager {
     }
 
     /// Asks for a folder name, creates the folder and files the given conversations into it.
+    @MainActor
     func presentNewFolderAlert(
         from controller: UIViewController,
         moving identifiers: [Conversation.ID] = [],
@@ -56,9 +57,67 @@ extension ConversationManager {
                 conversations: identifiers,
             )
         }
-        controller.present(alert, animated: true)
+        controller.presentOnTop(alert, animated: true)
     }
 
+    /// Submenu for moving one or more conversations into a folder, removing them from their folder, or creating a new folder.
+    @MainActor
+    func moveToFolderMenu(
+        for identifiers: [Conversation.ID],
+        in controller: UIViewController,
+    ) -> UIMenu {
+        let element = UIDeferredMenuElement.uncached { completion in
+            let currentFolders = ConversationManager.shared.folders.value
+            let memberships = ConversationManager.shared.folderMemberships.value
+            let currentFolderId: ConversationFolder.ID? = identifiers.count == 1 ? memberships[identifiers[0]] : nil
+            let isAnyFiled = identifiers.contains { memberships[$0] != nil }
+
+            var groups: [UIMenuElement] = []
+
+            if !currentFolders.isEmpty {
+                let folderActions = currentFolders.map { folder in
+                    UIAction(
+                        title: folder.title,
+                        image: UIImage(systemName: folder.id == currentFolderId ? "folder.fill" : "folder"),
+                        state: folder.id == currentFolderId ? .on : .off,
+                    ) { _ in
+                        ConversationManager.shared.moveConversations(identifiers, toFolder: folder.id)
+                    }
+                }
+                groups.append(UIMenu(title: "", options: [.displayInline], children: folderActions))
+            }
+
+            if isAnyFiled {
+                groups.append(UIMenu(title: "", options: [.displayInline], children: [
+                    UIAction(
+                        title: String(localized: "Remove from Folder"),
+                        image: UIImage(systemName: "folder.badge.minus"),
+                    ) { _ in
+                        ConversationManager.shared.moveConversations(identifiers, toFolder: nil)
+                    },
+                ]))
+            }
+
+            groups.append(UIMenu(title: "", options: [.displayInline], children: [
+                UIAction(
+                    title: String(localized: "New Folder..."),
+                    image: UIImage(systemName: "folder.badge.plus"),
+                ) { _ in
+                    ConversationManager.shared.presentNewFolderAlert(from: controller, moving: identifiers)
+                },
+            ]))
+
+            completion(groups)
+        }
+        return UIMenu(
+            title: String(localized: "Move to Folder"),
+            image: UIImage(systemName: "folder"),
+            children: [element],
+        )
+    }
+
+    /// Context menu for a folder row in the sidebar.
+    @MainActor
     func contextMenu(forFolder identifier: ConversationFolder.ID, in controller: UIViewController) -> UIMenu? {
         guard let folder = folders.value.first(where: { $0.id == identifier }) else { return nil }
         let members = folderMemberships.value
@@ -89,7 +148,7 @@ extension ConversationManager {
                         guard !title.isEmpty, title != folder.title else { return }
                         ConversationManager.shared.renameFolder(identifier: folder.id, title: title)
                     }
-                    controller.present(alert, animated: true)
+                    controller.presentOnTop(alert, animated: true)
                 },
             ]),
             UIMenu(options: [.displayInline], children: [
@@ -124,7 +183,7 @@ extension ConversationManager {
                             }
                         }
                     }
-                    controller.present(alert, animated: true)
+                    controller.presentOnTop(alert, animated: true)
                 },
             ]),
         ])
